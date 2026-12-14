@@ -226,7 +226,7 @@ struct SettingsView: View {
                         HStack(spacing: 6) {
                             Text("Toki")
                                 .font(.callout.weight(.semibold))
-                            Text("v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0")")
+                            Text("v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0")")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }

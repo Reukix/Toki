@@ -2215,7 +2215,7 @@ enum OfficialCLIRunners {
         }
 
         // Step 1: initialize handshake
-        writeJSONLine(#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"toki","version":"0.1.0"}}}"#)
+        writeJSONLine(#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"toki","version":"1.0.0"}}}"#)
 
         var buffer = Data()
         var initializedSent = false
@@ -2340,7 +2340,7 @@ enum OfficialCLIRunners {
             "jsonrpc": "2.0",
             "id": 1,
             "method": "initialize",
-            "params": ["clientInfo": ["name": AppIdentity.rpcClientName, "version": "0.1.0"]]
+            "params": ["clientInfo": ["name": AppIdentity.rpcClientName, "version": "1.0.0"]]
         ])
 
         var buffer = Data()

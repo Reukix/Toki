@@ -613,7 +613,7 @@ public struct SessionReaderModel: Hashable, Sendable {
                     for call in msg.toolCalls {
                         let touched = extractModifiedFiles(from: call, projectRoot: normalizedProjectRoot)
                         for item in touched {
-                            if turnFileSeen.insert(item.fileName).inserted {
+                            if turnFileSeen.insert(item.resolvedPath).inserted {
                                 turnFileNames.append(item.fileName)
                             }
                             if var acc = fileMap[item.resolvedPath] {

@@ -195,7 +195,7 @@ public struct CodexParser: AgentSessionParser {
                         lastTriggerTimestamp = ts
                         firstOutputTimestamp = nil
                     }
-                    let outputStr = (payload["output"] as? String) ?? ""
+                    let outputStr = (payload["output"] as? String) ?? ParserUtilities.stringifyJSON(payload["output"], pretty: false)
                     if ParserUtilities.looksLikeToolError(outputStr),
                        let cid = payload["call_id"] as? String,
                        let toolKey = toolKeyByCallId[cid] {
@@ -254,6 +254,12 @@ public struct CodexParser: AgentSessionParser {
                             deltaCached = ParserUtilities.intValue(lastDict["cached_input_tokens"])
                             deltaOutput = ParserUtilities.intValue(lastDict["output_tokens"])
                             deltaReasoning = ParserUtilities.intValue(lastDict["reasoning_output_tokens"])
+                        } else {
+                            // Cumulative counter reset without `last_token_usage`: treat new totals as this turn's usage
+                            deltaRawInput = curInput
+                            deltaCached = curCached
+                            deltaOutput = curOutput
+                            deltaReasoning = curReasoning
                         }
 
                         prevTotalInput = curInput
@@ -501,23 +507,53 @@ public struct CodexParser: AgentSessionParser {
             case "event_msg":
                 let eventType = payload["type"] as? String ?? ""
                 if eventType == "token_count", let info = payload["info"] as? [String: Any] {
-                    guard let totalDict = info["total_token_usage"] as? [String: Any] else { return }
-                    let curInput = ParserUtilities.intValue(totalDict["input_tokens"])
-                    let curCached = ParserUtilities.intValue(totalDict["cached_input_tokens"])
-                    let curOutput = ParserUtilities.intValue(totalDict["output_tokens"])
-                    let curReasoning = ParserUtilities.intValue(totalDict["reasoning_output_tokens"])
+                    var dIn = 0
+                    var dCache = 0
+                    var dOut = 0
+                    var dReas = 0
 
-                    let dIn = hasSeenCumulative ? max(0, curInput - prevTotalInput) : curInput
-                    let dCache = hasSeenCumulative ? max(0, curCached - prevTotalCached) : curCached
-                    let dOut = hasSeenCumulative ? max(0, curOutput - prevTotalOutput) : curOutput
-                    let dReas = hasSeenCumulative ? max(0, curReasoning - prevTotalReasoning) : curReasoning
-                    hasSeenCumulative = true
-                    prevTotalInput = curInput
-                    prevTotalCached = curCached
-                    prevTotalOutput = curOutput
-                    prevTotalReasoning = curReasoning
+                    if let totalDict = info["total_token_usage"] as? [String: Any] {
+                        let curInput = ParserUtilities.intValue(totalDict["input_tokens"])
+                        let curCached = ParserUtilities.intValue(totalDict["cached_input_tokens"])
+                        let curOutput = ParserUtilities.intValue(totalDict["output_tokens"])
+                        let curReasoning = ParserUtilities.intValue(totalDict["reasoning_output_tokens"])
 
-                    let clampedCache = min(dIn, dCache)
+                        if !hasSeenCumulative {
+                            hasSeenCumulative = true
+                            dIn = curInput
+                            dCache = curCached
+                            dOut = curOutput
+                            dReas = curReasoning
+                        } else if curInput >= prevTotalInput && curOutput >= prevTotalOutput {
+                            dIn = curInput - prevTotalInput
+                            dCache = max(0, curCached - prevTotalCached)
+                            dOut = curOutput - prevTotalOutput
+                            dReas = max(0, curReasoning - prevTotalReasoning)
+                        } else if let lastDict = info["last_token_usage"] as? [String: Any] {
+                            dIn = ParserUtilities.intValue(lastDict["input_tokens"])
+                            dCache = ParserUtilities.intValue(lastDict["cached_input_tokens"])
+                            dOut = ParserUtilities.intValue(lastDict["output_tokens"])
+                            dReas = ParserUtilities.intValue(lastDict["reasoning_output_tokens"])
+                        } else {
+                            dIn = curInput
+                            dCache = curCached
+                            dOut = curOutput
+                            dReas = curReasoning
+                        }
+                        prevTotalInput = curInput
+                        prevTotalCached = curCached
+                        prevTotalOutput = curOutput
+                        prevTotalReasoning = curReasoning
+                    } else if let lastDict = info["last_token_usage"] as? [String: Any] {
+                        dIn = ParserUtilities.intValue(lastDict["input_tokens"])
+                        dCache = ParserUtilities.intValue(lastDict["cached_input_tokens"])
+                        dOut = ParserUtilities.intValue(lastDict["output_tokens"])
+                        dReas = ParserUtilities.intValue(lastDict["reasoning_output_tokens"])
+                    } else {
+                        return
+                    }
+
+                    let clampedCache = min(dIn, max(0, dCache))
                     let turnUsage = TokenUsage(
                         inputTokens: max(0, dIn - clampedCache),
                         cacheReadTokens: clampedCache,

@@ -62,19 +62,43 @@ struct ModelsPricingView: View {
             return row.model.lowercased().contains(q)
                 || row.sources.contains { $0.displayName.lowercased().contains(q) }
         }
+        let asc = sortAscending
+        let col = sortColumn
         return rows.sorted { lhs, rhs in
-            let asc: Bool
-            switch sortColumn {
-            case .model: asc = lhs.model.localizedCaseInsensitiveCompare(rhs.model) == .orderedAscending
-            case .turns: asc = lhs.turnCount < rhs.turnCount
-            case .speed: asc = (lhs.averageOutputTokPerSec ?? -1) < (rhs.averageOutputTokPerSec ?? -1)
-            case .input: asc = lhs.usage.inputTokens < rhs.usage.inputTokens
-            case .cacheRead: asc = lhs.usage.cacheReadTokens < rhs.usage.cacheReadTokens
-            case .output: asc = lhs.usage.outputTokens < rhs.usage.outputTokens
-            case .hitRate: asc = lhs.usage.cacheHitRate < rhs.usage.cacheHitRate
-            case .cost: asc = lhs.costUSD < rhs.costUSD
+            let cmp: ComparisonResult
+            switch col {
+            case .model:
+                let c = lhs.model.localizedCaseInsensitiveCompare(rhs.model)
+                cmp = asc ? c : (c == .orderedAscending ? .orderedDescending : (c == .orderedDescending ? .orderedAscending : .orderedSame))
+            case .turns:
+                cmp = lhs.turnCount == rhs.turnCount ? .orderedSame : ((asc ? lhs.turnCount < rhs.turnCount : lhs.turnCount > rhs.turnCount) ? .orderedAscending : .orderedDescending)
+            case .speed:
+                let lVal = lhs.averageOutputTokPerSec.flatMap { $0.isFinite ? $0 : nil }
+                let rVal = rhs.averageOutputTokPerSec.flatMap { $0.isFinite ? $0 : nil }
+                switch (lVal, rVal) {
+                case let (l?, r?):
+                    cmp = l == r ? .orderedSame : ((asc ? l < r : l > r) ? .orderedAscending : .orderedDescending)
+                case (_?, nil): cmp = .orderedAscending
+                case (nil, _?): cmp = .orderedDescending
+                case (nil, nil): cmp = .orderedSame
+                }
+            case .input:
+                cmp = lhs.usage.inputTokens == rhs.usage.inputTokens ? .orderedSame : ((asc ? lhs.usage.inputTokens < rhs.usage.inputTokens : lhs.usage.inputTokens > rhs.usage.inputTokens) ? .orderedAscending : .orderedDescending)
+            case .cacheRead:
+                cmp = lhs.usage.cacheReadTokens == rhs.usage.cacheReadTokens ? .orderedSame : ((asc ? lhs.usage.cacheReadTokens < rhs.usage.cacheReadTokens : lhs.usage.cacheReadTokens > rhs.usage.cacheReadTokens) ? .orderedAscending : .orderedDescending)
+            case .output:
+                cmp = lhs.usage.outputTokens == rhs.usage.outputTokens ? .orderedSame : ((asc ? lhs.usage.outputTokens < rhs.usage.outputTokens : lhs.usage.outputTokens > rhs.usage.outputTokens) ? .orderedAscending : .orderedDescending)
+            case .hitRate:
+                let l = lhs.usage.cacheHitRate, r = rhs.usage.cacheHitRate
+                cmp = l == r ? .orderedSame : ((asc ? l < r : l > r) ? .orderedAscending : .orderedDescending)
+            case .cost:
+                let l = lhs.costUSD, r = rhs.costUSD
+                cmp = l == r ? .orderedSame : ((asc ? l < r : l > r) ? .orderedAscending : .orderedDescending)
             }
-            return sortAscending ? asc : !asc
+            if cmp != .orderedSame {
+                return cmp == .orderedAscending
+            }
+            return lhs.model < rhs.model
         }
     }
 
@@ -82,7 +106,7 @@ struct ModelsPricingView: View {
         let customHash = appState.pricing.customRates
             .sorted { $0.key < $1.key }
             .map { key, val in
-                "\(key):\(val.inputPerMillion):\(val.outputPerMillion):\(val.cacheReadPerMillion):\(val.cacheWritePerMillion):\(val.contextWindowTokens ?? 0)"
+                "\(key):\(val.displayName):\(val.provider.rawValue):\(val.inputPerMillion):\(val.outputPerMillion):\(val.cacheReadPerMillion):\(val.cacheWritePerMillion):\(val.contextWindowTokens ?? 0)"
             }
             .joined(separator: ",")
         let syncStamp = appState.pricing.lastModelsDevSyncAt?.timeIntervalSinceReferenceDate ?? 0

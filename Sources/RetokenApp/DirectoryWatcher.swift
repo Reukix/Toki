@@ -80,7 +80,6 @@ final class DirectoryWatcher {
 
         guard normalized != watchedPaths else { return }
         stop()
-        watchedPaths = normalized
         guard !normalized.isEmpty else { return }
 
         let box = StreamBox(debounceSeconds: debounceSeconds) {
@@ -125,6 +124,7 @@ final class DirectoryWatcher {
         ) {
             if box.attachAndStart(stream) {
                 activeBox = box
+                watchedPaths = normalized
             }
         } else {
             Unmanaged<StreamBox>.fromOpaque(retainedInfo).release()

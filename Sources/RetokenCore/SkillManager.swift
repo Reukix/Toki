@@ -445,13 +445,14 @@ public enum SkillManager {
             for entry in entries.sorted() where !entry.hasPrefix(".") {
                 let candidateDir = (normBase as NSString).appendingPathComponent(entry)
                 guard seenPluginDirs.insert(candidateDir).inserted else { continue }
+                let scopedOverrides = (provider == .antigravity && scope == .plugin) ? pluginOverrides : [:]
                 if let plugin = parsePluginDirectory(
                     dirPath: candidateDir,
                     folderName: entry,
                     provider: provider,
                     scope: scope,
                     projectName: projectName,
-                    enabledOverrides: pluginOverrides
+                    enabledOverrides: scopedOverrides
                 ) {
                     plugins.append(plugin)
                 } else if provider == .claudeCode {
@@ -468,7 +469,7 @@ public enum SkillManager {
                                 provider: provider,
                                 scope: scope,
                                 projectName: projectName,
-                                enabledOverrides: pluginOverrides
+                                enabledOverrides: [:]
                             ) {
                                 plugins.append(subPlugin)
                             }
@@ -1080,38 +1081,52 @@ public enum SkillManager {
     }
 
     /// Lightweight TOML parser for Codex `[mcp_servers.<name>]` blocks.
+    /// Handles inline `#` comments, quoted dotted server names (`[mcp_servers."foo.bar"]`),
+    /// multi-line & quote-aware `args = [...]` arrays, and skips all 3+ segment subtables (`.env`, `.http_headers`, etc.).
     public static func parseCodexTOMLMCPConfig(_ toml: String, configFilePath: String) -> [InstalledMCPServer] {
         var blocks: [String: (command: String?, args: [String], url: String?, enabled: Bool)] = [:]
         var currentServer: String? = nil
+        var pendingArgsServer: String? = nil
+        var pendingArgsBuffer = ""
 
         for rawLine in toml.components(separatedBy: .newlines) {
-            let line = rawLine.trimmingCharacters(in: .whitespaces)
-            if line.isEmpty || line.hasPrefix("#") { continue }
+            let stripped = stripTOMLInlineComment(rawLine).trimmingCharacters(in: .whitespaces)
+            if stripped.isEmpty { continue }
 
-            if line.hasPrefix("[") && line.hasSuffix("]") {
-                let header = String(line.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
-                if header.hasPrefix("mcp_servers.") {
-                    let rest = String(header.dropFirst("mcp_servers.".count))
-                    let serverName = rest.split(separator: ".").first.map(String.init) ?? ""
-                    let cleanName = stripYAMLQuotes(serverName)
-                    if !cleanName.isEmpty && !rest.contains(".env") {
-                        currentServer = cleanName
-                        if blocks[cleanName] == nil {
-                            blocks[cleanName] = (nil, [], nil, true)
-                        }
-                    } else {
-                        currentServer = nil
+            // Continue accumulating a multi-line `args = [ ... ]` value
+            if let argsServer = pendingArgsServer {
+                pendingArgsBuffer += " " + stripped
+                if tomlArrayHasClosingBracket(pendingArgsBuffer) {
+                    if var entry = blocks[argsServer] {
+                        entry.args = parseTOMLStringArray(pendingArgsBuffer)
+                        blocks[argsServer] = entry
+                    }
+                    pendingArgsServer = nil
+                    pendingArgsBuffer = ""
+                }
+                continue
+            }
+
+            if stripped.hasPrefix("[") && stripped.hasSuffix("]") && !stripped.hasPrefix("[[") {
+                let header = String(stripped.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
+                let segments = parseTOMLDottedHeader(header)
+                if segments.count == 2 && segments[0] == "mcp_servers" && !segments[1].isEmpty {
+                    let cleanName = segments[1]
+                    currentServer = cleanName
+                    if blocks[cleanName] == nil {
+                        blocks[cleanName] = (nil, [], nil, true)
                     }
                 } else {
+                    // Any other section or 3+ segment subtable (`[mcp_servers.foo.env]`, `.http_headers`, etc.)
                     currentServer = nil
                 }
                 continue
             }
 
             guard let name = currentServer, var entry = blocks[name],
-                  let eqIdx = line.firstIndex(of: "=") else { continue }
-            let key = String(line[..<eqIdx]).trimmingCharacters(in: .whitespaces)
-            let val = String(line[line.index(after: eqIdx)...]).trimmingCharacters(in: .whitespaces)
+                  let eqIdx = stripped.firstIndex(of: "=") else { continue }
+            let key = String(stripped[..<eqIdx]).trimmingCharacters(in: .whitespaces)
+            let val = String(stripped[stripped.index(after: eqIdx)...]).trimmingCharacters(in: .whitespaces)
 
             switch key {
             case "command":
@@ -1121,11 +1136,13 @@ public enum SkillManager {
             case "enabled":
                 entry.enabled = (val.lowercased() != "false")
             case "args":
-                if val.hasPrefix("[") && val.hasSuffix("]") {
-                    let inner = String(val.dropFirst().dropLast())
-                    entry.args = inner.split(separator: ",")
-                        .map { stripYAMLQuotes(String($0)) }
-                        .filter { !$0.isEmpty }
+                if val.hasPrefix("[") {
+                    if tomlArrayHasClosingBracket(val) {
+                        entry.args = parseTOMLStringArray(val)
+                    } else {
+                        pendingArgsServer = name
+                        pendingArgsBuffer = val
+                    }
                 }
             default:
                 break
@@ -1163,6 +1180,173 @@ public enum SkillManager {
         }.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     }
 
+    private static func stripTOMLInlineComment(_ line: String) -> String {
+        var inDouble = false
+        var inSingle = false
+        var escaped = false
+        for idx in line.indices {
+            let ch = line[idx]
+            if inDouble {
+                if escaped {
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch == "\"" {
+                    inDouble = false
+                }
+            } else if inSingle {
+                if ch == "'" {
+                    inSingle = false
+                }
+            } else {
+                if ch == "\"" {
+                    inDouble = true
+                } else if ch == "'" {
+                    inSingle = true
+                } else if ch == "#" {
+                    return String(line[..<idx])
+                }
+            }
+        }
+        return line
+    }
+
+    private static func parseTOMLDottedHeader(_ header: String) -> [String] {
+        var segments: [String] = []
+        var current = ""
+        var inDouble = false
+        var inSingle = false
+        var escaped = false
+
+        for ch in header {
+            if inDouble {
+                if escaped {
+                    current.append(ch)
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch == "\"" {
+                    inDouble = false
+                } else {
+                    current.append(ch)
+                }
+            } else if inSingle {
+                if ch == "'" {
+                    inSingle = false
+                } else {
+                    current.append(ch)
+                }
+            } else {
+                if ch == "\"" {
+                    inDouble = true
+                } else if ch == "'" {
+                    inSingle = true
+                } else if ch == "." {
+                    let trimmed = current.trimmingCharacters(in: .whitespaces)
+                    segments.append(trimmed)
+                    current = ""
+                } else {
+                    current.append(ch)
+                }
+            }
+        }
+        let tail = current.trimmingCharacters(in: .whitespaces)
+        if !tail.isEmpty || !segments.isEmpty {
+            segments.append(tail)
+        }
+        return segments
+    }
+
+    private static func tomlArrayHasClosingBracket(_ text: String) -> Bool {
+        var inDouble = false
+        var inSingle = false
+        var escaped = false
+        var depth = 0
+        for ch in text {
+            if inDouble {
+                if escaped { escaped = false }
+                else if ch == "\\" { escaped = true }
+                else if ch == "\"" { inDouble = false }
+            } else if inSingle {
+                if ch == "'" { inSingle = false }
+            } else {
+                if ch == "\"" { inDouble = true }
+                else if ch == "'" { inSingle = true }
+                else if ch == "[" { depth += 1 }
+                else if ch == "]" {
+                    depth -= 1
+                    if depth == 0 { return true }
+                }
+            }
+        }
+        return false
+    }
+
+    private static func parseTOMLStringArray(_ text: String) -> [String] {
+        guard let openIdx = text.firstIndex(of: "[") else { return [] }
+        var items: [String] = []
+        var current = ""
+        var inDouble = false
+        var inSingle = false
+        var escaped = false
+        var sawQuote = false
+        var finishedQuote = false
+
+        var idx = text.index(after: openIdx)
+        while idx < text.endIndex {
+            let ch = text[idx]
+            if inDouble {
+                if escaped {
+                    current.append(ch)
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch == "\"" {
+                    inDouble = false
+                    finishedQuote = true
+                } else {
+                    current.append(ch)
+                }
+            } else if inSingle {
+                if ch == "'" {
+                    inSingle = false
+                    finishedQuote = true
+                } else {
+                    current.append(ch)
+                }
+            } else {
+                if ch == "\"" {
+                    inDouble = true
+                    if !sawQuote {
+                        current = ""
+                        sawQuote = true
+                    }
+                } else if ch == "'" {
+                    inSingle = true
+                    if !sawQuote {
+                        current = ""
+                        sawQuote = true
+                    }
+                } else if ch == "," || ch == "]" {
+                    let val = sawQuote ? current : current.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !val.isEmpty || sawQuote {
+                        if !val.isEmpty {
+                            items.append(val)
+                        }
+                    }
+                    current = ""
+                    sawQuote = false
+                    finishedQuote = false
+                    if ch == "]" { break }
+                } else if !finishedQuote {
+                    current.append(ch)
+                }
+            }
+            idx = text.index(after: idx)
+        }
+        return items
+    }
+
     // MARK: - Safe Removal Actions (Trash for Directories, Surgical JSON Edit for Standalone MCP)
 
     /// Safely removes a user/workspace/plugin skill by moving it to the macOS Trash (reversible!).
@@ -1175,7 +1359,8 @@ public enum SkillManager {
         try removeManagedDirectory(
             at: skill.directoryPath,
             moveToTrash: moveToTrash,
-            requiredMarkerFiles: ["SKILL.md", "skill.md"]
+            requiredMarkerFiles: ["SKILL.md", "skill.md"],
+            allowedContainerNames: ["skills"]
         )
     }
 
@@ -1196,7 +1381,8 @@ public enum SkillManager {
                 "skills",
                 "mcp_config.json",
                 "mcp.json"
-            ]
+            ],
+            allowedContainerNames: ["plugins", "extensions"]
         )
     }
 
@@ -1232,7 +1418,8 @@ public enum SkillManager {
     private static func removeManagedDirectory(
         at rawPath: String,
         moveToTrash: Bool,
-        requiredMarkerFiles: [String]
+        requiredMarkerFiles: [String],
+        allowedContainerNames: Set<String>
     ) throws {
         let fm = FileManager.default
         let targetPath = (rawPath as NSString).standardizingPath
@@ -1244,9 +1431,14 @@ public enum SkillManager {
         }
         let isSymlink = (lstatAttrs?[.type] as? FileAttributeType) == .typeSymbolicLink
 
-        // Never allow deleting a shallow root like `/` or `/Users/foo`
+        // Resolve parent path canonically (without resolving the final symlink target itself)
+        // and verify the item lives strictly inside a managed skills/plugins/extensions root, never built-in.
+        let resolvedParent = targetURL.deletingLastPathComponent().resolvingSymlinksInPath()
+        let parentComponents = resolvedParent.pathComponents.filter { $0 != "/" }
         let pathComponents = targetURL.pathComponents.filter { $0 != "/" }
-        guard pathComponents.count >= 3 else {
+        guard pathComponents.count >= 3,
+              !parentComponents.contains(where: { $0.lowercased() == "builtin" }),
+              parentComponents.contains(where: { allowedContainerNames.contains($0.lowercased()) }) else {
             throw SkillManagerError.unsafeTarget(targetPath)
         }
 
@@ -1263,11 +1455,8 @@ public enum SkillManager {
             if isSymlink || !moveToTrash {
                 try fm.removeItem(at: targetURL)
             } else {
-                do {
-                    try fm.trashItem(at: targetURL, resultingItemURL: nil)
-                } catch {
-                    try fm.removeItem(at: targetURL)
-                }
+                // Never silently escalate a failed Trash move into permanent deletion (`removeItem`).
+                try fm.trashItem(at: targetURL, resultingItemURL: nil)
             }
         } catch {
             throw SkillManagerError.removalFailed(error.localizedDescription)

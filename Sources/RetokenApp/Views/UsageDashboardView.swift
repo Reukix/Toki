@@ -539,7 +539,15 @@ struct UsageDashboardView: View {
                         history: snap.historySamples,
                         matchedWindowTokens: snap.matchedWindowTokens[win.id] ?? 0,
                         cycleUsage: snap.matchedWindowUsages[win.id],
-                        historicalCycles: snap.archivedCycles[win.id] ?? [],
+                        historicalCycles: QuotaForecastEngine.buildHistoricalCycles(
+                            for: src,
+                            window: win,
+                            archivedCycles: snap.archivedCycles[win.id] ?? [],
+                            historySamples: snap.historySamples,
+                            orderedSourceSessions: nil,
+                            pricing: nil,
+                            now: now
+                        ),
                         now: now
                     )
                     return (src, snap, win, fc)
@@ -557,7 +565,15 @@ struct UsageDashboardView: View {
                 history: snap.historySamples,
                 matchedWindowTokens: snap.matchedWindowTokens[win.id] ?? 0,
                 cycleUsage: snap.matchedWindowUsages[win.id],
-                historicalCycles: snap.archivedCycles[win.id] ?? [],
+                historicalCycles: QuotaForecastEngine.buildHistoricalCycles(
+                    for: src,
+                    window: win,
+                    archivedCycles: snap.archivedCycles[win.id] ?? [],
+                    historySamples: snap.historySamples,
+                    orderedSourceSessions: nil,
+                    pricing: nil,
+                    now: now
+                ),
                 now: now
             )
             return (src, snap, win, fc)
@@ -893,7 +909,10 @@ struct UsageDashboardView: View {
                     } else {
                         VStack(spacing: 8) {
                             ForEach(snapshot.byProject.prefix(6)) { project in
-                                let gitInfo = appState.activeLocalGitSummary.projectsByName[project.projectName]
+                                let gitInfo = appState.activeLocalGitSummary.project(
+                                    matchingProjectPath: project.projectPath,
+                                    projectName: project.projectName
+                                )
                                 let gitRange = gitInfo?.totals(in: appState.timeRange, customRange: appState.activeCustomDateRange)
                                 ProjectSummaryRow(
                                     project: project,

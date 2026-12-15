@@ -1854,9 +1854,21 @@ public enum StatusLineBridgeManager {
         try fm.createDirectory(at: settingsDir, withIntermediateDirectories: true)
 
         var settingsDict: [String: Any] = [:]
-        if let existingData = try? Data(contentsOf: settingsURL),
-           let parsed = try? JSONSerialization.jsonObject(with: existingData) as? [String: Any] {
-            settingsDict = parsed
+        if fm.fileExists(atPath: settingsURL.path) {
+            let existingData: Data
+            do {
+                existingData = try Data(contentsOf: settingsURL)
+            } catch {
+                throw StatusLineBridgeError.writeFailed("无法读取现有配置文件，已中止写入以防覆盖：\(settingsURL.path)（\(error.localizedDescription)）")
+            }
+            let hasNonWhitespace = String(data: existingData, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            if !existingData.isEmpty && hasNonWhitespace {
+                guard let parsed = try? JSONSerialization.jsonObject(with: existingData) as? [String: Any] else {
+                    throw StatusLineBridgeError.writeFailed("现有配置文件 JSON 格式异常，已中止写入以防覆盖原有设置：\(settingsURL.path)")
+                }
+                settingsDict = parsed
+            }
         }
 
         let scriptURL = hookScriptURL(for: source, root: appSupport)
@@ -2187,10 +2199,9 @@ enum OfficialCLIRunners {
 
         let inPipe = Pipe()
         let outPipe = Pipe()
-        let errPipe = Pipe()
         proc.standardInput = inPipe
         proc.standardOutput = outPipe
-        proc.standardError = errPipe
+        proc.standardError = FileHandle.nullDevice
 
         do {
             try proc.run()
@@ -2215,7 +2226,7 @@ enum OfficialCLIRunners {
         }
 
         // Step 1: initialize handshake
-        writeJSONLine(#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"toki","version":"1.0.0"}}}"#)
+        writeJSONLine(#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"toki","version":"1.1.0"}}}"#)
 
         var buffer = Data()
         var initializedSent = false
@@ -2307,10 +2318,9 @@ enum OfficialCLIRunners {
 
         let inPipe = Pipe()
         let outPipe = Pipe()
-        let errPipe = Pipe()
         proc.standardInput = inPipe
         proc.standardOutput = outPipe
-        proc.standardError = errPipe
+        proc.standardError = FileHandle.nullDevice
 
         do {
             try proc.run()
@@ -2340,7 +2350,7 @@ enum OfficialCLIRunners {
             "jsonrpc": "2.0",
             "id": 1,
             "method": "initialize",
-            "params": ["clientInfo": ["name": AppIdentity.rpcClientName, "version": "1.0.0"]]
+            "params": ["clientInfo": ["name": AppIdentity.rpcClientName, "version": "1.1.0"]]
         ])
 
         var buffer = Data()
@@ -2785,36 +2795,305 @@ public actor AccountQuotaClient {
         return "\(source.rawValue)::\(label)"
     }
 
-    private static func resolveScopedList<T>(
+    private static func canConsumeLegacyUnscopedKey<T>(
         for source: AgentSource,
-        accountLabel: String?,
+        scopedKey: String,
         in store: [String: [T]]
-    ) -> (key: String, list: [T]) {
-        let scopedKey = accountStorageKey(for: source, accountLabel: accountLabel)
-        if let existing = store[scopedKey] {
-            return (scopedKey, existing)
-        }
-        // Seamless one-time migration from legacy provider-only key (`"codex"`) for the first account seen
+    ) -> Bool {
+        guard scopedKey != source.rawValue, store[source.rawValue] != nil else { return false }
         let prefix = "\(source.rawValue)::"
-        let hasAnyScopedForSource = store.keys.contains { $0.hasPrefix(prefix) }
-        if !hasAnyScopedForSource, let legacy = store[source.rawValue] {
-            return (scopedKey, legacy)
-        }
-        return (scopedKey, [])
+        let otherScopedExists = store.keys.contains { $0.hasPrefix(prefix) && $0 != scopedKey }
+        return !otherScopedExists
     }
 
-    private func recordCycleArchive(
+    private static func mergeHistorySamples(
+        _ primary: [QuotaHistorySample],
+        with secondary: [QuotaHistorySample]
+    ) -> [QuotaHistorySample] {
+        struct SampleKey: Hashable {
+            let windowId: String
+            let epochSecond: Int
+        }
+        var byKey: [SampleKey: QuotaHistorySample] = [:]
+        byKey.reserveCapacity(primary.count + secondary.count)
+        func insert(_ sample: QuotaHistorySample) {
+            let k = SampleKey(windowId: sample.windowId, epochSecond: Int(sample.timestamp.timeIntervalSince1970))
+            if let existing = byKey[k] {
+                let incomingRicher = (sample.observedCostUSD != nil || sample.observedTokens != nil)
+                    && (existing.observedCostUSD == nil && existing.observedTokens == nil)
+                let sameRichness = (sample.observedCostUSD != nil) == (existing.observedCostUSD != nil)
+                if incomingRicher || (sameRichness && sample.timestamp >= existing.timestamp) {
+                    byKey[k] = sample
+                }
+            } else {
+                byKey[k] = sample
+            }
+        }
+        for s in secondary { insert(s) }
+        for s in primary { insert(s) }
+        return byKey.values.sorted {
+            if $0.timestamp != $1.timestamp { return $0.timestamp < $1.timestamp }
+            return $0.windowId < $1.windowId
+        }
+    }
+
+    private static func mergeCycleRecord(_ existing: QuotaCycleRecord, with incoming: QuotaCycleRecord) -> QuotaCycleRecord {
+        let newer = incoming.lastObservedAt >= existing.lastObservedAt ? incoming : existing
+        let peakUsed = max(existing.peakUsedPercent, incoming.peakUsedPercent)
+        let bestTokens = max(existing.totalTokens, incoming.totalTokens)
+        let bestCost = max(existing.costUSD, incoming.costUSD)
+        let bestTurns = max(existing.turnCount, incoming.turnCount)
+        let breakdownSource = incoming.totalTokens >= existing.totalTokens ? incoming : existing
+        let isLocalOnly = existing.isLocalOnly && incoming.isLocalOnly
+        let inferredCost: Double? = {
+            if !isLocalOnly && peakUsed >= 8.0 && bestCost >= 0.05 {
+                return bestCost / (peakUsed / 100.0)
+            }
+            return newer.inferredTotalCostUSD ?? existing.inferredTotalCostUSD
+        }()
+        let inferredTok: Int? = {
+            if !isLocalOnly && peakUsed >= 8.0 && bestTokens >= 10_000 {
+                return Int((Double(bestTokens) / (peakUsed / 100.0)).rounded())
+            }
+            return newer.inferredTotalTokens ?? existing.inferredTotalTokens
+        }()
+        return QuotaCycleRecord(
+            id: existing.id,
+            source: newer.source,
+            windowId: newer.windowId,
+            windowLabel: newer.windowLabel,
+            windowMinutes: newer.windowMinutes,
+            cycleStart: newer.cycleStart,
+            resetsAt: newer.resetsAt,
+            peakUsedPercent: peakUsed,
+            lastUsedPercent: newer.lastUsedPercent,
+            lastObservedAt: newer.lastObservedAt,
+            totalTokens: bestTokens,
+            inputTokens: breakdownSource.inputTokens,
+            outputTokens: breakdownSource.outputTokens,
+            cacheReadTokens: breakdownSource.cacheReadTokens,
+            cacheWriteTokens: breakdownSource.cacheWriteTokens,
+            costUSD: bestCost,
+            turnCount: bestTurns,
+            inferredTotalCostUSD: inferredCost,
+            inferredTotalTokens: inferredTok,
+            isLocalOnly: isLocalOnly
+        )
+    }
+
+    private static func upsertCycleRecord(_ incoming: QuotaCycleRecord, into list: inout [QuotaCycleRecord]) {
+        if let idx = list.firstIndex(where: {
+            $0.windowId == incoming.windowId && abs($0.resetsAt.timeIntervalSince(incoming.resetsAt)) <= 15 * 60
+        }) {
+            list[idx] = mergeCycleRecord(list[idx], with: incoming)
+        } else {
+            list.append(incoming)
+        }
+    }
+
+    private static func resolveScopedHistoryReadOnly(
+        for source: AgentSource,
+        accountLabel: String?,
+        in store: [String: [QuotaHistorySample]]
+    ) -> [QuotaHistorySample] {
+        let scopedKey = accountStorageKey(for: source, accountLabel: accountLabel)
+        let existing = store[scopedKey] ?? []
+        if canConsumeLegacyUnscopedKey(for: source, scopedKey: scopedKey, in: store),
+           let legacy = store[source.rawValue] {
+            return mergeHistorySamples(existing, with: legacy)
+        }
+        return existing
+    }
+
+    private static func resolveScopedCyclesReadOnly(
+        for source: AgentSource,
+        accountLabel: String?,
+        in store: [String: [QuotaCycleRecord]]
+    ) -> [QuotaCycleRecord] {
+        let scopedKey = accountStorageKey(for: source, accountLabel: accountLabel)
+        var list = store[scopedKey] ?? []
+        if canConsumeLegacyUnscopedKey(for: source, scopedKey: scopedKey, in: store),
+           let legacy = store[source.rawValue] {
+            for rec in legacy {
+                upsertCycleRecord(rec, into: &list)
+            }
+        }
+        return list
+    }
+
+    private static func inferFallbackWindow(
+        for source: AgentSource,
+        windowId: String,
+        existingRecords: [QuotaCycleRecord]
+    ) -> QuotaWindow {
+        if let prev = existingRecords.first(where: { $0.windowId == windowId }) {
+            return QuotaWindow(
+                id: windowId,
+                label: prev.windowLabel,
+                usedPercent: 0,
+                windowMinutes: prev.windowMinutes,
+                resetsAt: nil,
+                isModelPool: source == .antigravity || windowId.contains("sonnet") || windowId.contains("opus")
+            )
+        }
+        let lower = windowId.lowercased()
+        switch source {
+        case .antigravity:
+            if lower.contains("gemini") && (lower.contains("week") || lower.contains("7d")) {
+                return QuotaWindow(id: windowId, label: "Gemini · 7 天", usedPercent: 0, windowMinutes: 10080, isModelPool: true)
+            }
+            if lower.contains("gemini") {
+                return QuotaWindow(id: windowId, label: "Gemini · 5 小时", usedPercent: 0, windowMinutes: 300, isModelPool: true)
+            }
+            if lower.contains("3p") || lower.contains("claude") || lower.contains("gpt") {
+                if lower.contains("week") || lower.contains("7d") {
+                    return QuotaWindow(id: windowId, label: "Claude / GPT · 7 天", usedPercent: 0, windowMinutes: 10080, isModelPool: true)
+                }
+                return QuotaWindow(id: windowId, label: "Claude / GPT · 5 小时", usedPercent: 0, windowMinutes: 300, isModelPool: true)
+            }
+        case .claudeCode:
+            if lower.contains("sonnet") {
+                return QuotaWindow(id: windowId, label: "Sonnet 7天池", usedPercent: 0, windowMinutes: 10080, isModelPool: true)
+            }
+            if lower.contains("opus") {
+                return QuotaWindow(id: windowId, label: "Opus 7天池", usedPercent: 0, windowMinutes: 10080, isModelPool: true)
+            }
+            if lower.contains("7d") || lower.contains("week") {
+                return QuotaWindow(id: windowId, label: "7 天窗口", usedPercent: 0, windowMinutes: 10080, isModelPool: false)
+            }
+        case .codex:
+            if lower.contains("secondary") || lower.contains("7d") || lower.contains("week") {
+                return QuotaWindow(id: windowId, label: "7 天窗口", usedPercent: 0, windowMinutes: 10080, isModelPool: false)
+            }
+        }
+        let mins: Int = (lower.contains("30d") || lower.contains("month")) ? 43200
+            : ((lower.contains("week") || lower.contains("7d")) ? 10080 : 300)
+        let label = mins >= 43200 ? "30 天窗口" : (mins >= 10080 ? "7 天窗口" : "5 小时窗口")
+        return QuotaWindow(id: windowId, label: label, usedPercent: 0, windowMinutes: mins, isModelPool: false)
+    }
+
+    private static func isIdleZeroCycle(_ rec: QuotaCycleRecord) -> Bool {
+        !rec.isLocalOnly && rec.peakUsedPercent < 0.05 && rec.totalTokens == 0 && rec.costUSD < 0.005 && rec.turnCount == 0
+    }
+
+    private static func cyclesOverlapSignificantly(_ a: QuotaCycleRecord, _ b: QuotaCycleRecord) -> Bool {
+        let overlapStart = max(a.cycleStart, b.cycleStart)
+        let overlapEnd = min(a.resetsAt, b.resetsAt)
+        return overlapEnd.timeIntervalSince(overlapStart) > 60
+    }
+
+    static func recordCycleArchive(
         for source: AgentSource,
         accountLabel: String?,
         windows: [QuotaWindow],
         matchedUsages: [String: QuotaCycleUsage],
+        providerHistory: [QuotaHistorySample] = [],
+        sessions: [SessionSummary] = [],
+        pricing: PricingCatalog = .defaultCatalog,
         observedAt: Date,
         in store: inout [String: [QuotaCycleRecord]]
     ) -> [String: [QuotaCycleRecord]] {
-        let resolved = Self.resolveScopedList(for: source, accountLabel: accountLabel, in: store)
-        let key = resolved.key
-        var list = resolved.list
+        let key = accountStorageKey(for: source, accountLabel: accountLabel)
+        var list = store[key] ?? []
+        if canConsumeLegacyUnscopedKey(for: source, scopedKey: key, in: store),
+           let legacy = store.removeValue(forKey: source.rawValue) {
+            for rec in legacy {
+                upsertCycleRecord(rec, into: &list)
+            }
+        }
 
+        let orderedSourceSessions: [SessionSummary] = sessions.isEmpty
+            ? []
+            : UsageAnalyticsEngine.orderedForDeduplication(sessions.filter { $0.source == source })
+
+        // 1. Harvest any completed cycles present in history samples before history retention trims them
+        var activeResetsByWindow: [String: Date] = [:]
+        for win in windows where !win.isExpired(at: observedAt) {
+            if let r = win.resetsAt, r > observedAt {
+                activeResetsByWindow[win.id] = r
+            }
+        }
+
+        struct CompletedGroup {
+            let windowId: String
+            var resetsAt: Date
+            var samples: [QuotaHistorySample]
+        }
+        var completedGroups: [CompletedGroup] = []
+        for sample in providerHistory {
+            guard let sReset = sample.resetsAt, sReset <= observedAt.addingTimeInterval(60) else { continue }
+            if let activeReset = activeResetsByWindow[sample.windowId],
+               abs(activeReset.timeIntervalSince(sReset)) <= 15 * 60 {
+                continue
+            }
+            if let idx = completedGroups.firstIndex(where: {
+                $0.windowId == sample.windowId && abs($0.resetsAt.timeIntervalSince(sReset)) <= 15 * 60
+            }) {
+                completedGroups[idx].samples.append(sample)
+                if sample.timestamp >= (completedGroups[idx].samples.map(\.timestamp).max() ?? .distantPast) {
+                    completedGroups[idx].resetsAt = sReset
+                }
+            } else {
+                completedGroups.append(CompletedGroup(windowId: sample.windowId, resetsAt: sReset, samples: [sample]))
+            }
+        }
+
+        for group in completedGroups {
+            let sorted = group.samples.sorted { $0.timestamp < $1.timestamp }
+            guard let last = sorted.last else { continue }
+            let peakUsed = sorted.map(\.usedPercent).max() ?? last.usedPercent
+            let sampleTokens = sorted.compactMap(\.observedTokens).max() ?? 0
+            let sampleCost = sorted.compactMap(\.observedCostUSD).max() ?? 0
+            let sampleTurns = sorted.compactMap(\.observedTurnCount).max() ?? 0
+            // Skip untouched idle 0% rolling-window placeholders (e.g. sliding `now + 5h` while inactive)
+            guard peakUsed >= 0.05 || sampleTokens > 0 || sampleCost >= 0.005 || sampleTurns > 0 else { continue }
+
+            let templateWin = windows.first(where: { $0.id == group.windowId })
+                ?? inferFallbackWindow(for: source, windowId: group.windowId, existingRecords: list)
+            let duration = QuotaForecastEngine.inferDurationSeconds(for: templateWin)
+            let windowMinutes = templateWin.windowMinutes ?? max(1, Int((duration / 60.0).rounded()))
+            let cycleStart = group.resetsAt.addingTimeInterval(-duration)
+
+            let liveUsage: QuotaCycleUsage? = orderedSourceSessions.isEmpty ? nil : QuotaForecastEngine.computeCycleUsage(
+                for: source,
+                window: templateWin,
+                cycleStart: cycleStart,
+                cycleEnd: group.resetsAt,
+                orderedSourceSessions: orderedSourceSessions,
+                pricing: pricing,
+                now: observedAt
+            )
+            let bestTokens = max(liveUsage?.totalTokens ?? 0, sampleTokens)
+            let bestCost = max(liveUsage?.costUSD ?? 0, sampleCost)
+            let bestTurns = max(liveUsage?.turnCount ?? 0, sampleTurns)
+            let inferredCost: Double? = (peakUsed >= 8.0 && bestCost >= 0.05) ? (bestCost / (peakUsed / 100.0)) : nil
+            let inferredTok: Int? = (peakUsed >= 8.0 && bestTokens >= 10_000) ? Int((Double(bestTokens) / (peakUsed / 100.0)).rounded()) : nil
+
+            let harvested = QuotaCycleRecord(
+                source: source,
+                windowId: group.windowId,
+                windowLabel: templateWin.label,
+                windowMinutes: windowMinutes,
+                cycleStart: cycleStart,
+                resetsAt: group.resetsAt,
+                peakUsedPercent: peakUsed,
+                lastUsedPercent: last.usedPercent,
+                lastObservedAt: last.timestamp,
+                totalTokens: bestTokens,
+                inputTokens: liveUsage?.inputTokens ?? 0,
+                outputTokens: liveUsage?.outputTokens ?? 0,
+                cacheReadTokens: liveUsage?.cacheReadTokens ?? 0,
+                cacheWriteTokens: liveUsage?.cacheWriteTokens ?? 0,
+                costUSD: bestCost,
+                turnCount: bestTurns,
+                inferredTotalCostUSD: inferredCost,
+                inferredTotalTokens: inferredTok,
+                isLocalOnly: false
+            )
+            upsertCycleRecord(harvested, into: &list)
+        }
+
+        // 2. Record currently active windows (skip creating brand-new empty 0% records for idle rolling windows)
         for win in windows {
             guard !win.isExpired(at: observedAt) else { continue }
             guard let resetsAt = win.resetsAt, resetsAt > observedAt else { continue }
@@ -2864,6 +3143,8 @@ public actor AccountQuotaClient {
                 let used = win.usedPercent
                 let tok = usage?.totalTokens ?? 0
                 let cost = usage?.costUSD ?? 0
+                let turns = usage?.turnCount ?? 0
+                guard used >= 0.05 || tok > 0 || cost >= 0.005 || turns > 0 else { continue }
                 let inferredCost: Double? = (used >= 8.0 && cost >= 0.05) ? (cost / (used / 100.0)) : nil
                 let inferredTok: Int? = (used >= 8.0 && tok >= 10_000) ? Int((Double(tok) / (used / 100.0)).rounded()) : nil
                 list.append(
@@ -2883,7 +3164,7 @@ public actor AccountQuotaClient {
                         cacheReadTokens: usage?.cacheReadTokens ?? 0,
                         cacheWriteTokens: usage?.cacheWriteTokens ?? 0,
                         costUSD: cost,
-                        turnCount: usage?.turnCount ?? 0,
+                        turnCount: turns,
                         inferredTotalCostUSD: inferredCost,
                         inferredTotalTokens: inferredTok,
                         isLocalOnly: false
@@ -2892,14 +3173,73 @@ public actor AccountQuotaClient {
             }
         }
 
-        // Keep up to 12 most recent cycles per windowId
+        // 3. Finalize local usage on completed cycles (catching turns right before reset) & prune 0% ghost cycles
+        list = list.filter { !isIdleZeroCycle($0) }
+        if !orderedSourceSessions.isEmpty {
+            for idx in list.indices {
+                let rec = list[idx]
+                guard rec.resetsAt <= observedAt, !rec.isLocalOnly, rec.peakUsedPercent >= 0.05 else { continue }
+                let templateWin = windows.first(where: { $0.id == rec.windowId })
+                    ?? inferFallbackWindow(for: source, windowId: rec.windowId, existingRecords: list)
+                let live = QuotaForecastEngine.computeCycleUsage(
+                    for: source,
+                    window: templateWin,
+                    cycleStart: rec.cycleStart,
+                    cycleEnd: rec.resetsAt,
+                    orderedSourceSessions: orderedSourceSessions,
+                    pricing: pricing,
+                    now: observedAt
+                )
+                let bestTokens = max(rec.totalTokens, live.totalTokens)
+                let bestCost = max(rec.costUSD, live.costUSD)
+                let bestTurns = max(rec.turnCount, live.turnCount)
+                if bestTokens > rec.totalTokens || bestCost > rec.costUSD + 0.001 || bestTurns > rec.turnCount {
+                    let useLiveBreakdown = live.totalTokens >= rec.totalTokens
+                    let inferredCost: Double? = (rec.peakUsedPercent >= 8.0 && bestCost >= 0.05)
+                        ? (bestCost / (rec.peakUsedPercent / 100.0))
+                        : rec.inferredTotalCostUSD
+                    let inferredTok: Int? = (rec.peakUsedPercent >= 8.0 && bestTokens >= 10_000)
+                        ? Int((Double(bestTokens) / (rec.peakUsedPercent / 100.0)).rounded())
+                        : rec.inferredTotalTokens
+                    list[idx] = QuotaCycleRecord(
+                        id: rec.id,
+                        source: rec.source,
+                        windowId: rec.windowId,
+                        windowLabel: rec.windowLabel,
+                        windowMinutes: rec.windowMinutes,
+                        cycleStart: rec.cycleStart,
+                        resetsAt: rec.resetsAt,
+                        peakUsedPercent: rec.peakUsedPercent,
+                        lastUsedPercent: rec.lastUsedPercent,
+                        lastObservedAt: rec.lastObservedAt,
+                        totalTokens: bestTokens,
+                        inputTokens: useLiveBreakdown ? live.inputTokens : rec.inputTokens,
+                        outputTokens: useLiveBreakdown ? live.outputTokens : rec.outputTokens,
+                        cacheReadTokens: useLiveBreakdown ? live.cacheReadTokens : rec.cacheReadTokens,
+                        cacheWriteTokens: useLiveBreakdown ? live.cacheWriteTokens : rec.cacheWriteTokens,
+                        costUSD: bestCost,
+                        turnCount: bestTurns,
+                        inferredTotalCostUSD: inferredCost,
+                        inferredTotalTokens: inferredTok,
+                        isLocalOnly: false
+                    )
+                }
+            }
+        }
+
+        // Group per windowId, remove any residual <0.05% record overlapping a real cycle, and keep up to 16 newest cycles per window
         var grouped: [String: [QuotaCycleRecord]] = [:]
         for rec in list {
             grouped[rec.windowId, default: []].append(rec)
         }
         var trimmedAll: [QuotaCycleRecord] = []
         for (winId, recs) in grouped {
-            let newest = Array(recs.sorted { $0.resetsAt > $1.resetsAt }.prefix(12))
+            let realRecs = recs.filter { $0.peakUsedPercent >= 0.05 }
+            let cleaned = recs.filter { rec in
+                if rec.peakUsedPercent >= 0.05 { return true }
+                return !realRecs.contains { cyclesOverlapSignificantly(rec, $0) }
+            }
+            let newest = Array(cleaned.sorted { $0.resetsAt > $1.resetsAt }.prefix(16))
             grouped[winId] = newest
             trimmedAll.append(contentsOf: newest)
         }
@@ -2907,22 +3247,142 @@ public actor AccountQuotaClient {
         return grouped
     }
 
-    private func recordHistorySamples(
+    /// Compacts one window's history to `maxCount` while preserving full-resolution recent tail AND
+    /// pinning cycle start/peak/end + earliest local-cost anchor in the older prefix.
+    private static func compactSingleWindowHistory(
+        _ sortedSamples: [QuotaHistorySample],
+        maxCount: Int = 240,
+        recentTailCount: Int = 120
+    ) -> [QuotaHistorySample] {
+        guard sortedSamples.count > maxCount else { return sortedSamples }
+        let keepTail = min(recentTailCount, maxCount / 2)
+        let splitIdx = sortedSamples.count - keepTail
+        let older = Array(sortedSamples[..<splitIdx])
+        let recent = Array(sortedSamples[splitIdx...])
+        let olderBudget = maxCount - keepTail
+        guard olderBudget > 0, !older.isEmpty else { return recent }
+        if older.count <= olderBudget {
+            return older + recent
+        }
+
+        // Pin earliest sample + cycle boundary/peak/cost-anchor indices across each reset cycle in `older`
+        var pinned = Set<Int>([0, older.count - 1])
+        var runStart = 0
+        func pinRun(_ start: Int, _ end: Int) {
+            guard start <= end else { return }
+            pinned.insert(start)
+            pinned.insert(end)
+            var peakIdx = start
+            var firstCostIdx: Int? = nil
+            for i in start...end {
+                if older[i].usedPercent > older[peakIdx].usedPercent {
+                    peakIdx = i
+                }
+                if firstCostIdx == nil && older[i].observedCostUSD != nil {
+                    firstCostIdx = i
+                }
+            }
+            pinned.insert(peakIdx)
+            if let cIdx = firstCostIdx {
+                pinned.insert(cIdx)
+            }
+        }
+
+        for i in 1..<older.count {
+            let prevReset = older[i - 1].resetsAt
+            let curReset = older[i].resetsAt
+            let sameCycle: Bool = {
+                switch (prevReset, curReset) {
+                case (.some(let a), .some(let b)):
+                    return abs(a.timeIntervalSince(b)) <= 15 * 60
+                case (.none, .none):
+                    return true
+                default:
+                    return false
+                }
+            }()
+            if !sameCycle {
+                pinRun(runStart, i - 1)
+                runStart = i
+            }
+        }
+        pinRun(runStart, older.count - 1)
+
+        var selectedIndices: [Int]
+        if pinned.count >= olderBudget {
+            selectedIndices = Array(pinned.sorted().suffix(olderBudget))
+        } else {
+            let remainingSlots = olderBudget - pinned.count
+            let unpinned = (0..<older.count).filter { !pinned.contains($0) }
+            if unpinned.count <= remainingSlots {
+                selectedIndices = (0..<older.count).map { $0 }
+            } else {
+                var picked = pinned
+                let tMin = older.first!.timestamp.timeIntervalSince1970
+                let tMax = older.last!.timestamp.timeIntervalSince1970
+                let span = tMax - tMin
+                if span > 60 {
+                    // Time-stratified selection so the full multi-day trajectory stays visually even
+                    var cursor = 0
+                    for slot in 0..<remainingSlots {
+                        let targetT = tMin + span * (Double(slot + 1) / Double(remainingSlots + 1))
+                        while cursor + 1 < unpinned.count && older[unpinned[cursor]].timestamp.timeIntervalSince1970 < targetT {
+                            cursor += 1
+                        }
+                        var best = unpinned[cursor]
+                        if cursor > 0 {
+                            let prevCand = unpinned[cursor - 1]
+                            if !picked.contains(prevCand) {
+                                let dCur = abs(older[best].timestamp.timeIntervalSince1970 - targetT)
+                                let dPrev = abs(older[prevCand].timestamp.timeIntervalSince1970 - targetT)
+                                if dPrev < dCur { best = prevCand }
+                            }
+                        }
+                        picked.insert(best)
+                    }
+                }
+                // Top up if any target timestamps collided on the same index
+                if picked.count < olderBudget {
+                    let strideStep = max(1.0, Double(unpinned.count) / Double(olderBudget - picked.count + 1))
+                    var pos = 0.0
+                    while picked.count < olderBudget && Int(pos) < unpinned.count {
+                        picked.insert(unpinned[Int(pos)])
+                        pos += strideStep
+                    }
+                }
+                selectedIndices = picked.sorted()
+            }
+        }
+
+        return selectedIndices.map { older[$0] } + recent
+    }
+
+    static func recordHistorySamples(
         for source: AgentSource,
         accountLabel: String?,
         windows: [QuotaWindow],
         matchedUsages: [String: QuotaCycleUsage],
         observedAt: Date,
         in store: inout [String: [QuotaHistorySample]]
-    ) -> [QuotaHistorySample] {
-        let resolved = Self.resolveScopedList(for: source, accountLabel: accountLabel, in: store)
-        let key = resolved.key
-        let retentionCutoff = observedAt.addingTimeInterval(-14 * 86400)
-        var list = resolved.list.filter { $0.timestamp >= retentionCutoff }
+    ) -> (unpruned: [QuotaHistorySample], retained: [QuotaHistorySample]) {
+        let key = accountStorageKey(for: source, accountLabel: accountLabel)
+        var list = store[key] ?? []
+        if canConsumeLegacyUnscopedKey(for: source, scopedKey: key, in: store),
+           let legacy = store.removeValue(forKey: source.rawValue) {
+            list = mergeHistorySamples(list, with: legacy)
+        } else {
+            list = mergeHistorySamples(list, with: [])
+        }
+
+        let windowsById = Dictionary(uniqueKeysWithValues: windows.map { ($0.id, $0) })
 
         for win in windows {
             let lastSame = list.last { $0.windowId == win.id }
             let usage = matchedUsages[win.id]
+            let duration = QuotaForecastEngine.inferDurationSeconds(for: win)
+            let isMultiDay = duration >= 36 * 3600
+            let heartbeatInterval: TimeInterval = isMultiDay ? 3600 : 1200
+
             let shouldAppend: Bool
             if let last = lastSame {
                 let dt = observedAt.timeIntervalSince(last.timestamp)
@@ -2937,7 +3397,17 @@ public actor AccountQuotaClient {
                         return true
                     }
                 }()
-                shouldAppend = dt >= 180 || deltaUsed >= 0.5 || resetChanged
+                if dt < 0 {
+                    shouldAppend = false
+                } else if resetChanged {
+                    shouldAppend = dt >= 1 || deltaUsed >= 0.05
+                } else if deltaUsed >= 0.5 {
+                    shouldAppend = dt >= 30
+                } else if deltaUsed >= 0.05 {
+                    shouldAppend = dt >= 180
+                } else {
+                    shouldAppend = dt >= heartbeatInterval
+                }
             } else {
                 shouldAppend = true
             }
@@ -2957,12 +3427,39 @@ public actor AccountQuotaClient {
             }
         }
 
-        // Keep bounded per provider (newest 160 samples across all windows)
-        if list.count > 160 {
-            list = Array(list.suffix(160))
+        let unpruned = mergeHistorySamples(list, with: [])
+
+        // Bound history independently per windowId so idle/fast windows never evict 7d/30d cycles
+        var byWindow: [String: [QuotaHistorySample]] = [:]
+        for sample in unpruned {
+            byWindow[sample.windowId, default: []].append(sample)
         }
-        store[key] = list
-        return list
+        var retained: [QuotaHistorySample] = []
+        retained.reserveCapacity(min(unpruned.count, byWindow.count * 240))
+        for (winId, samples) in byWindow {
+            let duration: TimeInterval = {
+                if let win = windowsById[winId] {
+                    return QuotaForecastEngine.inferDurationSeconds(for: win)
+                }
+                let lower = winId.lowercased()
+                if lower.contains("30") || lower.contains("month") { return 30 * 86400 }
+                if lower.contains("week") || lower.contains("7d") { return 7 * 86400 }
+                return 5 * 3600
+            }()
+            let retentionSeconds: TimeInterval = duration >= 36 * 3600
+                ? max(21 * 86400, duration * 1.5)
+                : 14 * 86400
+            let cutoff = observedAt.addingTimeInterval(-retentionSeconds)
+            let fresh = samples.filter { $0.timestamp >= cutoff }
+            let compacted = compactSingleWindowHistory(fresh, maxCount: 240, recentTailCount: 120)
+            retained.append(contentsOf: compacted)
+        }
+        retained.sort {
+            if $0.timestamp != $1.timestamp { return $0.timestamp < $1.timestamp }
+            return $0.windowId < $1.windowId
+        }
+        store[key] = retained
+        return (unpruned: unpruned, retained: retained)
     }
 
     private func saveCachedSnapshots(_ snapshots: [AgentSource: AccountQuotaSnapshot]) {
@@ -2983,24 +3480,21 @@ public actor AccountQuotaClient {
         allowCLIProbe: Bool,
         force: Bool,
         targetSource: AgentSource? = nil,
+        targetSources: [AgentSource]? = nil,
         onProviderUpdated: (@Sendable (AgentSource, AccountQuotaSnapshot) async -> Void)? = nil
     ) async -> [AgentSource: AccountQuotaSnapshot] {
         let now = Date()
-        var results = loadCachedSnapshots()
-        let sourcesToCheck = targetSource.map { [$0] } ?? AgentSource.allCases
+        let initialCached = loadCachedSnapshots()
+        let sourcesToCheck = targetSources ?? targetSource.map { [$0] } ?? AgentSource.allCases
 
         let home = self.homeDirectory
         let support = self.appSupportRoot
-        var history = loadHistory()
-        var historyChanged = false
-        var cycleArchive = loadCycleArchive()
-        var cycleArchiveChanged = false
 
         // Run provider checks concurrently and emit each snapshot immediately as soon as it returns!
         await withTaskGroup(of: (AgentSource, AccountQuotaSnapshot).self) { group in
             for src in sourcesToCheck {
                 let rolling = computeRollingConsumption(for: src, sessions: sessions, pricing: pricing, now: now)
-                let prevSnap = results[src]
+                let prevSnap = initialCached[src]
                 let lastProbe = lastCLIFetchAt[src] ?? .distantPast
                 let canProbeCLI = allowCLIProbe && (force || now.timeIntervalSince(lastProbe) >= 120)
 
@@ -3047,12 +3541,14 @@ public actor AccountQuotaClient {
                     lastCLIFetchAt[src] = finishedAt
                 }
 
+                // Anchor matched local token attribution to the snapshot's observation timestamp so stale fallback
+                // snapshots never attribute tokens from a subsequent cycle into an already-expired window.
                 let matchedUsages = QuotaForecastEngine.computeWindowCycleUsages(
                     for: src,
                     windows: snap.windows,
                     sessions: sessions,
                     pricing: pricing,
-                    now: finishedAt
+                    now: snap.lastUpdatedAt
                 )
                 let matchedTokens = Dictionary(
                     uniqueKeysWithValues: matchedUsages.compactMap { id, usage in
@@ -3060,32 +3556,40 @@ public actor AccountQuotaClient {
                     }
                 )
 
+                // Reload & mutate actor-owned state per provider AFTER awaiting so concurrent fetchAll calls
+                // for different providers never clobber each other's cachedSnapshots, history, or cycleArchive.
+                var liveHistory = loadHistory()
+                var liveCycleArchive = loadCycleArchive()
                 let providerHistory: [QuotaHistorySample]
                 let providerCyclesByWindow: [String: [QuotaCycleRecord]]
                 if snap.dataSource.isAuthoritative && !snap.windows.isEmpty {
-                    providerHistory = recordHistorySamples(
+                    let historyUpdate = Self.recordHistorySamples(
                         for: src,
                         accountLabel: snap.accountLabel,
                         windows: snap.windows,
                         matchedUsages: matchedUsages,
                         observedAt: snap.lastUpdatedAt,
-                        in: &history
+                        in: &liveHistory
                     )
-                    historyChanged = true
+                    providerHistory = historyUpdate.retained
+                    saveHistory(liveHistory)
 
-                    providerCyclesByWindow = recordCycleArchive(
+                    providerCyclesByWindow = Self.recordCycleArchive(
                         for: src,
                         accountLabel: snap.accountLabel,
                         windows: snap.windows,
                         matchedUsages: matchedUsages,
+                        providerHistory: historyUpdate.unpruned,
+                        sessions: sessions,
+                        pricing: pricing,
                         observedAt: snap.lastUpdatedAt,
-                        in: &cycleArchive
+                        in: &liveCycleArchive
                     )
-                    cycleArchiveChanged = true
+                    saveCycleArchive(liveCycleArchive)
                 } else {
-                    providerHistory = Self.resolveScopedList(for: src, accountLabel: snap.accountLabel, in: history).list
+                    providerHistory = Self.resolveScopedHistoryReadOnly(for: src, accountLabel: snap.accountLabel, in: liveHistory)
                     var grouped: [String: [QuotaCycleRecord]] = [:]
-                    for rec in Self.resolveScopedList(for: src, accountLabel: snap.accountLabel, in: cycleArchive).list {
+                    for rec in Self.resolveScopedCyclesReadOnly(for: src, accountLabel: snap.accountLabel, in: liveCycleArchive) {
                         grouped[rec.windowId, default: []].append(rec)
                     }
                     providerCyclesByWindow = grouped
@@ -3097,19 +3601,14 @@ public actor AccountQuotaClient {
                     matchedWindowUsages: matchedUsages,
                     archivedCycles: providerCyclesByWindow
                 )
-                results[src] = enriched
-                saveCachedSnapshots(results)
+                var liveResults = loadCachedSnapshots()
+                liveResults[src] = enriched
+                saveCachedSnapshots(liveResults)
                 await onProviderUpdated?(src, enriched)
             }
         }
 
-        if historyChanged {
-            saveHistory(history)
-        }
-        if cycleArchiveChanged {
-            saveCycleArchive(cycleArchive)
-        }
-        return results
+        return loadCachedSnapshots()
     }
 
     /// Consumes a Codex rate-limit reset card via official `codex app-server` JSON-RPC (`account/rateLimitResetCredit/consume`).
@@ -3222,7 +3721,7 @@ public actor AccountQuotaClient {
             }
             email = active
         }
-        let prevMatchesCurrentAgy: Bool = {
+        var prevMatchesCurrentAgy: Bool = {
             guard let prevEmail = prevSnapshot?.accountLabel, let curEmail = email else { return true }
             return prevEmail.caseInsensitiveCompare(curEmail) == .orderedSame
         }()
@@ -3234,10 +3733,19 @@ public actor AccountQuotaClient {
                 homeDirectory: homeDirectory,
                 now: now
             ) {
+                let resolvedPlanTier: String? = {
+                    if let directTier = directParsed.planTier { return directTier }
+                    if let parsedEmail = directParsed.accountLabel,
+                       let prevEmail = prevSnapshot?.accountLabel,
+                       parsedEmail.caseInsensitiveCompare(prevEmail) != .orderedSame {
+                        return nil
+                    }
+                    return planTier
+                }()
                 return AccountQuotaSnapshot(
                     source: .antigravity,
                     accountLabel: directParsed.accountLabel ?? email,
-                    planTier: directParsed.planTier ?? planTier,
+                    planTier: resolvedPlanTier,
                     dataSource: .officialCLI,
                     sourceComponentLabel: "agy 直连",
                     detectedCLIPath: cliPath,
@@ -3262,6 +3770,11 @@ public actor AccountQuotaClient {
             if let authStatus = OfficialCLIRunners.checkAgyLoginStatus(executablePath: cliPath, homeDirectory: homeDirectory) {
                 agySignedIn = authStatus.loggedIn
                 if let authEmail = authStatus.email, !authEmail.isEmpty {
+                    if let prevEmail = prevSnapshot?.accountLabel,
+                       prevEmail.caseInsensitiveCompare(authEmail) != .orderedSame {
+                        planTier = nil
+                        prevMatchesCurrentAgy = false
+                    }
                     email = authEmail
                 }
             }
@@ -3275,10 +3788,19 @@ public actor AccountQuotaClient {
             } else {
                 switch OfficialCLIRunners.runAgyUsage(executablePath: cliPath, homeDirectory: homeDirectory, now: now) {
                 case .success(let parsed):
+                    let resolvedPlanTier: String? = {
+                        if let parsedTier = parsed.planTier { return parsedTier }
+                        if let parsedEmail = parsed.accountLabel,
+                           let prevEmail = prevSnapshot?.accountLabel,
+                           parsedEmail.caseInsensitiveCompare(prevEmail) != .orderedSame {
+                            return nil
+                        }
+                        return planTier
+                    }()
                     return AccountQuotaSnapshot(
                         source: .antigravity,
                         accountLabel: parsed.accountLabel ?? email,
-                        planTier: parsed.planTier ?? planTier,
+                        planTier: resolvedPlanTier,
                         dataSource: .officialCLI,
                         sourceComponentLabel: "agy CLI",
                         detectedCLIPath: cliPath,
@@ -3360,26 +3882,35 @@ public actor AccountQuotaClient {
                 freshestSL = (parsed, attrs.modifiedAt)
             }
         }
-        if let sl = freshestSL, !sl.parsed.windows.isEmpty {
-            return AccountQuotaSnapshot(
-                source: .antigravity,
-                accountLabel: sl.parsed.accountLabel ?? email,
-                planTier: sl.parsed.planTier ?? planTier,
-                dataSource: .statusLineHook,
-                sourceComponentLabel: "agy StatusLine",
-                detectedCLIPath: cliPath,
-                desktopAppInstalled: hasDesktopApp,
-                windows: sl.parsed.windows,
-                credits: sl.parsed.credits,
-                rolling5hTokens: rolling.tokens5h,
-                rolling5hCostUSD: rolling.cost5hUSD,
-                rolling7dTokens: rolling.tokens7d,
-                rolling7dCostUSD: rolling.cost7dUSD,
-                lastUpdatedAt: sl.parsed.observedAt ?? sl.mtime,
-                statusMessage: nil,
-                supportsStatusLineBridge: true,
-                statusLineBridgeInstalled: bridgeInstalled
-            )
+        if let sl = freshestSL, !sl.parsed.windows.isEmpty, agySignedIn != false {
+            let slMatchesCurrentAccount: Bool = {
+                if let slEmail = sl.parsed.accountLabel, !slEmail.isEmpty,
+                   let curEmail = email, !curEmail.isEmpty {
+                    return slEmail.caseInsensitiveCompare(curEmail) == .orderedSame
+                }
+                return prevMatchesCurrentAgy
+            }()
+            if slMatchesCurrentAccount {
+                return AccountQuotaSnapshot(
+                    source: .antigravity,
+                    accountLabel: sl.parsed.accountLabel ?? email,
+                    planTier: sl.parsed.planTier ?? planTier,
+                    dataSource: .statusLineHook,
+                    sourceComponentLabel: "agy StatusLine",
+                    detectedCLIPath: cliPath,
+                    desktopAppInstalled: hasDesktopApp,
+                    windows: sl.parsed.windows,
+                    credits: sl.parsed.credits,
+                    rolling5hTokens: rolling.tokens5h,
+                    rolling5hCostUSD: rolling.cost5hUSD,
+                    rolling7dTokens: rolling.tokens7d,
+                    rolling7dCostUSD: rolling.cost7dUSD,
+                    lastUpdatedAt: sl.parsed.observedAt ?? sl.mtime,
+                    statusMessage: nil,
+                    supportsStatusLineBridge: true,
+                    statusLineBridgeInstalled: bridgeInstalled
+                )
+            }
         }
 
         // Priority 3: Honest local consumption summary + clear guidance for Antigravity Desktop users
@@ -3655,9 +4186,15 @@ public actor AccountQuotaClient {
 
         // Priority 2: Official `claude` CLI `/usage` via POSIX PTY (pre-checked via fast `claude auth status` JSON)
         var cliErrorHint: String? = nil
+        var claudeLoggedIn: Bool? = nil
         if let cliPath, canProbeCLI {
-            if let authStatus = OfficialCLIRunners.checkClaudeAuthStatus(executablePath: cliPath, homeDirectory: homeDirectory),
-               !authStatus.loggedIn {
+            if let authStatus = OfficialCLIRunners.checkClaudeAuthStatus(executablePath: cliPath, homeDirectory: homeDirectory) {
+                claudeLoggedIn = authStatus.loggedIn
+                if let authEmail = authStatus.email, !authEmail.isEmpty {
+                    email = authEmail
+                }
+            }
+            if claudeLoggedIn == false {
                 cliErrorHint = "未登录 Claude 订阅账号（仅统计本地用量）"
             } else {
                 switch OfficialCLIRunners.runClaudeUsagePTY(
@@ -3710,26 +4247,35 @@ public actor AccountQuotaClient {
             )
         }
 
-        // Fall back to older StatusLine snapshot if CLI probe failed
-        if let sl = freshestSL {
-            return AccountQuotaSnapshot(
-                source: .claudeCode,
-                accountLabel: sl.parsed.accountLabel ?? email,
-                planTier: sl.parsed.planTier ?? planTier,
-                dataSource: .statusLineHook,
-                sourceComponentLabel: "Claude StatusLine",
-                detectedCLIPath: cliPath,
-                windows: sl.parsed.windows,
-                credits: sl.parsed.credits,
-                rolling5hTokens: rolling.tokens5h,
-                rolling5hCostUSD: rolling.cost5hUSD,
-                rolling7dTokens: rolling.tokens7d,
-                rolling7dCostUSD: rolling.cost7dUSD,
-                lastUpdatedAt: sl.parsed.observedAt ?? sl.mtime,
-                statusMessage: nil,
-                supportsStatusLineBridge: true,
-                statusLineBridgeInstalled: bridgeInstalled
-            )
+        // Fall back to older StatusLine snapshot if CLI probe failed, ONLY when still signed into the matching account
+        if let sl = freshestSL, claudeLoggedIn != false {
+            let slMatchesCurrentAccount: Bool = {
+                if let slEmail = sl.parsed.accountLabel, !slEmail.isEmpty,
+                   let curEmail = email, !curEmail.isEmpty {
+                    return slEmail.caseInsensitiveCompare(curEmail) == .orderedSame
+                }
+                return prevMatchesCurrentClaude
+            }()
+            if slMatchesCurrentAccount {
+                return AccountQuotaSnapshot(
+                    source: .claudeCode,
+                    accountLabel: sl.parsed.accountLabel ?? email,
+                    planTier: sl.parsed.planTier ?? planTier,
+                    dataSource: .statusLineHook,
+                    sourceComponentLabel: "Claude StatusLine",
+                    detectedCLIPath: cliPath,
+                    windows: sl.parsed.windows,
+                    credits: sl.parsed.credits,
+                    rolling5hTokens: rolling.tokens5h,
+                    rolling5hCostUSD: rolling.cost5hUSD,
+                    rolling7dTokens: rolling.tokens7d,
+                    rolling7dCostUSD: rolling.cost7dUSD,
+                    lastUpdatedAt: sl.parsed.observedAt ?? sl.mtime,
+                    statusMessage: nil,
+                    supportsStatusLineBridge: true,
+                    statusLineBridgeInstalled: bridgeInstalled
+                )
+            }
         }
 
         // Priority 3: Honest local consumption summary + official component guidance

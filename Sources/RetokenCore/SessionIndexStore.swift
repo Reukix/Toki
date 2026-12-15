@@ -22,9 +22,16 @@ public struct ScanResult: Sendable {
     }
 }
 
+private struct EmptyFileRecord: Codable, Sendable {
+    var fileSize: Int64
+    var fileModifiedAt: Date
+    var auxiliaryFingerprint: String?
+}
+
 private struct IndexCacheFile: Codable {
     var version: Int
     var entries: [String: SessionSummary]
+    var emptyFiles: [String: EmptyFileRecord]?
 }
 
 /// Manages concurrent discovery, incremental mtime+size caching, and on-demand transcript loading.
@@ -33,7 +40,9 @@ public actor SessionIndexStore {
     private let parsers: [AgentSource: any AgentSessionParser]
     private let cacheURL: URL
     private var cache: [String: SessionSummary] = [:]
+    private var emptyCache: [String: EmptyFileRecord] = [:]
     private var cacheLoaded = false
+    private var cacheGeneration: UInt64 = 0
     private var pendingSaveTask: Task<Void, Never>? = nil
 
     public init(
@@ -57,7 +66,11 @@ public actor SessionIndexStore {
     }
 
     public func clearCache() {
+        cacheGeneration &+= 1
+        pendingSaveTask?.cancel()
+        pendingSaveTask = nil
         cache.removeAll()
+        emptyCache.removeAll()
         cacheLoaded = true
         try? FileManager.default.removeItem(at: cacheURL)
     }
@@ -65,6 +78,7 @@ public actor SessionIndexStore {
     /// Scans all enabled sources concurrently, reusing cached summaries for unchanged files.
     public func scan(configurations: [SourceConfiguration]) async -> ScanResult {
         loadCacheIfNeeded()
+        let scanGeneration = cacheGeneration
 
         let fm = FileManager.default
         var allDiscovered: [DiscoveredSessionFile] = []
@@ -89,7 +103,7 @@ public actor SessionIndexStore {
 
         let discoveredPaths = Set(allDiscovered.map(\.filePath))
 
-        // Partition into cache hits vs files needing (re)parsing
+        // Partition into cache hits (positive & negative) vs files needing (re)parsing
         var summaries: [SessionSummary] = []
         var filesToParse: [DiscoveredSessionFile] = []
         var cacheHits = 0
@@ -101,6 +115,11 @@ public actor SessionIndexStore {
                cached.auxiliaryFingerprint == file.auxiliaryFingerprint {
                 summaries.append(cached)
                 cacheHits += 1
+            } else if let empty = emptyCache[file.filePath],
+                      empty.fileSize == file.fileSize,
+                      abs(empty.fileModifiedAt.timeIntervalSince(file.modifiedAt)) < 0.5,
+                      empty.auxiliaryFingerprint == file.auxiliaryFingerprint {
+                cacheHits += 1
             } else {
                 filesToParse.append(file)
             }
@@ -108,15 +127,15 @@ public actor SessionIndexStore {
 
         // Parse modified/new files concurrently
         let parsersCopy = self.parsers
-        let parsedPairs: [(String, SessionSummary?)] = await withTaskGroup(of: (String, SessionSummary?).self) { group in
+        let parsedPairs: [(DiscoveredSessionFile, SessionSummary?)] = await withTaskGroup(of: (DiscoveredSessionFile, SessionSummary?).self) { group in
             for file in filesToParse {
                 guard let parser = parsersCopy[file.source] else { continue }
                 group.addTask {
                     let summary = try? parser.parseSummary(file: file)
-                    return (file.filePath, summary)
+                    return (file, summary)
                 }
             }
-            var results: [(String, SessionSummary?)] = []
+            var results: [(DiscoveredSessionFile, SessionSummary?)] = []
             results.reserveCapacity(filesToParse.count)
             for await item in group {
                 results.append(item)
@@ -124,20 +143,39 @@ public actor SessionIndexStore {
             return results
         }
 
-        var updatedCache = cache.filter { discoveredPaths.contains($0.key) }
-        for (path, maybeSummary) in parsedPairs {
-            if let summary = maybeSummary {
-                summaries.append(summary)
-                updatedCache[path] = summary
-            } else {
-                updatedCache.removeValue(forKey: path)
+        if scanGeneration == cacheGeneration {
+            var updatedCache = cache.filter { discoveredPaths.contains($0.key) }
+            var updatedEmpty = emptyCache.filter { discoveredPaths.contains($0.key) }
+            for (file, maybeSummary) in parsedPairs {
+                if let summary = maybeSummary {
+                    summaries.append(summary)
+                    updatedCache[file.filePath] = summary
+                    updatedEmpty.removeValue(forKey: file.filePath)
+                } else {
+                    updatedCache.removeValue(forKey: file.filePath)
+                    updatedEmpty[file.filePath] = EmptyFileRecord(
+                        fileSize: file.fileSize,
+                        fileModifiedAt: file.modifiedAt,
+                        auxiliaryFingerprint: file.auxiliaryFingerprint
+                    )
+                }
             }
-        }
 
-        let cacheChanged = !filesToParse.isEmpty || updatedCache.count != cache.count
-        cache = updatedCache
-        if cacheChanged {
-            scheduleDeferredCacheSave(entries: updatedCache)
+            let cacheChanged = !filesToParse.isEmpty
+                || updatedCache.count != cache.count
+                || updatedEmpty.count != emptyCache.count
+            cache = updatedCache
+            emptyCache = updatedEmpty
+            if cacheChanged {
+                scheduleDeferredCacheSave(generation: scanGeneration)
+            }
+        } else {
+            // `clearCache()` ran while this scan was suspended; return parsed results without repopulating cleared cache.
+            for (_, maybeSummary) in parsedPairs {
+                if let summary = maybeSummary {
+                    summaries.append(summary)
+                }
+            }
         }
 
         // Deduplicate by `SessionSummary.id` (e.g., if Codex `sessions` and `archived_sessions` contain the same sessionId)
@@ -208,6 +246,7 @@ public actor SessionIndexStore {
             if let decoded = try? PropertyListDecoder().decode(IndexCacheFile.self, from: data),
                decoded.version == Self.cacheVersion {
                 cache = decoded.entries
+                emptyCache = decoded.emptyFiles ?? [:]
                 return
             }
         }
@@ -216,33 +255,47 @@ public actor SessionIndexStore {
         if let decoded = try? decoder.decode(IndexCacheFile.self, from: data),
            decoded.version == Self.cacheVersion {
             cache = decoded.entries
+            emptyCache = decoded.emptyFiles ?? [:]
         }
     }
 
-    private func scheduleDeferredCacheSave(entries: [String: SessionSummary]) {
+    private func scheduleDeferredCacheSave(generation: UInt64) {
         pendingSaveTask?.cancel()
         let url = cacheURL
-        let version = Self.cacheVersion
         let needsImmediatePersist = !FileManager.default.fileExists(atPath: url.path)
 
         if needsImmediatePersist {
-            Self.writeCacheFile(entries: entries, to: url, version: version)
+            persistCacheIfCurrent(generation: generation)
             return
         }
 
-        pendingSaveTask = Task.detached(priority: .background) {
+        pendingSaveTask = Task(priority: .background) {
             try? await Task.sleep(for: .seconds(6))
             guard !Task.isCancelled else { return }
-            Self.writeCacheFile(entries: entries, to: url, version: version)
+            self.persistCacheIfCurrent(generation: generation)
         }
     }
 
-    private static func writeCacheFile(entries: [String: SessionSummary], to url: URL, version: Int) {
+    private func persistCacheIfCurrent(generation: UInt64) {
+        guard cacheGeneration == generation else { return }
+        Self.writeCacheFile(entries: cache, emptyFiles: emptyCache, to: cacheURL, version: Self.cacheVersion)
+    }
+
+    private static func writeCacheFile(
+        entries: [String: SessionSummary],
+        emptyFiles: [String: EmptyFileRecord],
+        to url: URL,
+        version: Int
+    ) {
         let dir = url.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let encoder = PropertyListEncoder()
         encoder.outputFormat = .binary
-        let payload = IndexCacheFile(version: version, entries: entries)
+        let payload = IndexCacheFile(
+            version: version,
+            entries: entries,
+            emptyFiles: emptyFiles.isEmpty ? nil : emptyFiles
+        )
         if let data = try? encoder.encode(payload) {
             try? data.write(to: url, options: .atomic)
         }

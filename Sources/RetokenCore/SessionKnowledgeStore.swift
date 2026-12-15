@@ -224,7 +224,10 @@ public enum SessionKnowledgeDistiller {
         var md: [String] = []
         md.append("---")
         md.append("name: \(slug)")
-        md.append("description: \"\(summaryDesc.replacingOccurrences(of: "\"", with: "\\\""))\"")
+        let escapedDesc = summaryDesc
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        md.append("description: \"\(escapedDesc)\"")
         md.append("---")
         md.append("")
         md.append("# \(session.title)")

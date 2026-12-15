@@ -226,7 +226,7 @@ struct SettingsView: View {
                         HStack(spacing: 6) {
                             Text("Toki")
                                 .font(.callout.weight(.semibold))
-                            Text("v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0")")
+                            Text("v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.0")")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }
@@ -267,7 +267,7 @@ struct SettingsView: View {
             guard let snap = quotas[src] else { return false }
             return snap.dataSource.isAuthoritative && !snap.windows.isEmpty
         }
-        let inactiveSources = AgentSource.allCases.filter { !activeSources.contains($0) }
+        let inactiveSources = activeSources.isEmpty ? [] : AgentSource.allCases.filter { !activeSources.contains($0) }
         let primarySources = activeSources.isEmpty ? AgentSource.allCases : activeSources
 
         return Section {
@@ -290,17 +290,18 @@ struct SettingsView: View {
             }
 
             ForEach(primarySources) { src in
-                quotaProviderSettingsRow(src, snap: quotas[src], showBridgeButton: false)
+                quotaProviderSettingsRow(src, snap: quotas[src], showBridgeButton: activeSources.isEmpty)
             }
 
-            if !inactiveSources.isEmpty || primarySources.contains(where: { $0 == .antigravity || $0 == .claudeCode }) {
-                DisclosureGroup("未接入工具与高级配置", isExpanded: $showAdvancedQuotaSources) {
+            let totalSamples = appState.activeAccountQuotas.values.reduce(0) { $0 + $1.historySamples.count }
+            if !inactiveSources.isEmpty || activeSources.contains(.antigravity) || totalSamples > 0 {
+                DisclosureGroup(inactiveSources.isEmpty ? "高级配置" : "未接入工具与高级配置", isExpanded: $showAdvancedQuotaSources) {
                     VStack(alignment: .leading, spacing: 10) {
                         ForEach(inactiveSources) { src in
                             quotaProviderSettingsRow(src, snap: quotas[src], showBridgeButton: true)
                         }
 
-                        if primarySources.contains(.antigravity) {
+                        if activeSources.contains(.antigravity) {
                             let agSnap = quotas[.antigravity]
                             let agInstalled = agSnap?.statusLineBridgeInstalled ?? false
                             HStack(spacing: 10) {
@@ -329,7 +330,6 @@ struct SettingsView: View {
                             .padding(.top, 2)
                         }
 
-                        let totalSamples = appState.activeAccountQuotas.values.reduce(0) { $0 + $1.historySamples.count }
                         HStack(spacing: 10) {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("消耗预测本地采样历史")
@@ -523,6 +523,7 @@ struct SettingsView: View {
                     }
                     .glassButton()
                     .controlSize(.small)
+                    .disabled(appState.isSyncingGitHub)
                 }
             }
 
@@ -550,6 +551,7 @@ struct SettingsView: View {
                         tokenDraft = ""
                         Task {
                             await appState.saveGitHubToken(toSave)
+                            guard appState.githubError == nil else { return }
                             tokenSavedHint = true
                             try? await Task.sleep(for: .seconds(1.5))
                             tokenSavedHint = false
@@ -643,6 +645,7 @@ struct SettingsView: View {
                             ),
                             format: .number.precision(.fractionLength(0...2))
                         )
+                        .id("daily-\(appState.pricing.currency.rawValue)-\(rate)")
                         .textFieldStyle(.roundedBorder)
                         .monospacedDigit()
                         .multilineTextAlignment(.trailing)
@@ -661,6 +664,7 @@ struct SettingsView: View {
                             ),
                             format: .number.precision(.fractionLength(0...2))
                         )
+                        .id("monthly-\(appState.pricing.currency.rawValue)-\(rate)")
                         .textFieldStyle(.roundedBorder)
                         .monospacedDigit()
                         .multilineTextAlignment(.trailing)
@@ -782,7 +786,9 @@ struct SettingsView: View {
                             .help("在 Finder 中查看")
                         }
                         if !config.customPaths.isEmpty {
+                            let isLastPath = config.effectivePaths.count <= 1
                             Button {
+                                guard !isLastPath else { return }
                                 var updated = config
                                 updated.customPaths.removeAll { ($0 as NSString).expandingTildeInPath == path }
                                 appState.updateSourceConfig(updated)
@@ -790,9 +796,11 @@ struct SettingsView: View {
                             } label: {
                                 Image(systemName: "trash")
                                     .font(.caption)
-                                    .foregroundStyle(.red)
+                                    .foregroundStyle(isLastPath ? Color.secondary : Color.red)
                             }
                             .buttonStyle(.borderless)
+                            .disabled(isLastPath)
+                            .help(isLastPath ? "至少保留一个日志目录（如需重置默认目录请点击「恢复默认」）" : "移除此目录")
                         }
                     }
                     .padding(.horizontal, 9)

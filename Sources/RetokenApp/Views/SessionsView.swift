@@ -273,7 +273,10 @@ struct SessionsView: View {
         if messageId == "__meta__" {
             return
         }
-        // Ensure target message isn't hidden by compact mode or filters
+        // Ensure target message isn't hidden by compact mode, search query, or filters
+        if !transcriptSearch.isEmpty {
+            transcriptSearch = ""
+        }
         if compactReadingMode, !cachedReaderModel.turns.contains(where: { $0.id == messageId }) {
             compactReadingMode = false
         }
@@ -291,10 +294,16 @@ struct SessionsView: View {
         guard let targetId = appState.pendingSessionScrollTargetId,
               let currentId = appState.selectedSessionId,
               appState.loadedTranscripts[currentId] != nil else { return }
+        if let expectedSessionId = appState.pendingSessionScrollTargetSessionId,
+           expectedSessionId != currentId {
+            return
+        }
         appState.pendingSessionScrollTargetId = nil
+        appState.pendingSessionScrollTargetSessionId = nil
         appState.pendingSessionSearchHighlight = nil
         Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(60))
+            guard appState.selectedSessionId == currentId else { return }
             jumpWithinCurrentTranscript(to: targetId)
         }
     }
@@ -302,8 +311,21 @@ struct SessionsView: View {
     // MARK: - Top Liquid Glass Filter Bar
     private var filterHeaderBar: some View {
         @Bindable var state = appState
-        let starredCount = appState.knowledgeData.starredSessionIds.count
-        let allTags = appState.knowledgeData.allTagCounts
+        let activeIds = Set(appState.activeSessions.map(\.id))
+        let scopedAnnotations = appState.knowledgeData.annotations.filter { activeIds.contains($0.key) }
+        let starredCount = scopedAnnotations.values.filter(\.isStarred).count
+        let allTags: [(tag: String, count: Int)] = {
+            var counts: [String: Int] = [:]
+            for ann in scopedAnnotations.values {
+                for t in ann.tags {
+                    counts[t, default: 0] += 1
+                }
+            }
+            return counts.map { ($0.key, $0.value) }.sorted {
+                if $0.1 != $1.1 { return $0.1 > $1.1 }
+                return $0.0.localizedCaseInsensitiveCompare($1.0) == .orderedAscending
+            }
+        }()
 
         return HStack(spacing: 8) {
             LiquidGlassGroup(spacing: 6) {
@@ -574,11 +596,15 @@ struct SessionsView: View {
         let effectiveCost = children.isEmpty
             ? appState.estimatedCostUSD(for: session)
             : appState.combinedCostUSD(for: session)
+        let effectiveTokens: Int? = children.isEmpty
+            ? nil
+            : appState.combinedTotalTokens(for: session)
 
         VStack(spacing: 3) {
             SessionBrowserRow(
                 session: session,
                 costText: appState.pricing.formatCost(usd: effectiveCost, compact: true),
+                tokensOverride: effectiveTokens,
                 isSelected: appState.selectedSessionId == session.id,
                 isLiveActive: Date().timeIntervalSince(session.updatedAt) < 300,
                 isStarred: ann?.isStarred ?? false,
@@ -724,6 +750,7 @@ struct SessionsView: View {
         } else {
             appState.selectedSessionId = hit.sessionId
             appState.pendingSessionScrollTargetId = hit.messageId
+            appState.pendingSessionScrollTargetSessionId = hit.sessionId
             appState.pendingSessionSearchHighlight = appState.sessionSearchQuery
         }
     }
@@ -833,8 +860,11 @@ struct SessionsView: View {
 
     private func buildFolderGroups(from sessions: [SessionSummary]) -> [ProjectSessionGroup] {
         let grouped = Dictionary(grouping: sessions, by: \.projectName)
+        let includeSub = appState.includeSubagents
         let groups = grouped.map { name, items -> ProjectSessionGroup in
-            let cost = items.reduce(0.0) { $0 + appState.estimatedCostUSD(for: $1) }
+            let cost = items.reduce(0.0) { acc, s in
+                acc + (includeSub ? appState.estimatedCostUSD(for: s) : appState.combinedCostUSD(for: s))
+            }
             let latest = items.map(\.updatedAt).max() ?? .distantPast
             let path = items.compactMap(\.projectPath).first
             return ProjectSessionGroup(
@@ -851,8 +881,10 @@ struct SessionsView: View {
         case .highestCost:
             return groups.sorted { $0.totalCostUSD > $1.totalCostUSD }
         case .mostTokens:
-            return groups.sorted {
-                $0.sessions.reduce(0) { $0 + $1.totalUsage.totalTokens } > $1.sessions.reduce(0) { $0 + $1.totalUsage.totalTokens }
+            return groups.sorted { lhs, rhs in
+                let lt = lhs.sessions.reduce(0) { $0 + (includeSub ? $1.totalUsage.totalTokens : appState.combinedTotalTokens(for: $1)) }
+                let rt = rhs.sessions.reduce(0) { $0 + (includeSub ? $1.totalUsage.totalTokens : appState.combinedTotalTokens(for: $1)) }
+                return lt > rt
             }
         case .mostMessages:
             return groups.sorted {
@@ -1115,7 +1147,10 @@ struct SessionsView: View {
                             .help("在首选终端打开项目目录并执行：\(SystemActions.resumeBaseCLICommand(for: session))")
                         }
 
-                        if let ghRepo = appState.activeLocalGitSummary.projectsByName[session.projectName],
+                        if let ghRepo = appState.activeLocalGitSummary.project(
+                            matchingProjectPath: session.projectPath,
+                            projectName: session.projectName
+                        ),
                            let ghURL = ghRepo.remoteGitHubURL {
                             Button {
                                 SystemActions.openURL(ghURL)
@@ -1635,7 +1670,7 @@ struct SessionsView: View {
                         } else {
                             ForEach(readerModel.outline) { item in
                                 Button {
-                                    pendingScrollTargetId = item.id
+                                    jumpWithinCurrentTranscript(to: item.id)
                                 } label: {
                                     VStack(alignment: .leading, spacing: 3.5) {
                                         HStack(spacing: 5) {
@@ -2462,6 +2497,7 @@ private struct FTSSearchHitRow: View {
 private struct SessionBrowserRow: View {
     let session: SessionSummary
     let costText: String
+    var tokensOverride: Int? = nil
     let isSelected: Bool
     let isLiveActive: Bool
     var isStarred: Bool = false
@@ -2550,7 +2586,7 @@ private struct SessionBrowserRow: View {
 
                     Spacer()
 
-                    Text(TokenFormatter.compact(session.totalUsage.totalTokens))
+                    Text(TokenFormatter.compact(tokensOverride ?? session.totalUsage.totalTokens))
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
                     Text(costText)

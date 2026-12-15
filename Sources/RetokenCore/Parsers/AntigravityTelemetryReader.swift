@@ -127,23 +127,31 @@ public enum AntigravityTelemetryReader {
         }
 
         var results: [Int: AntigravityStepTelemetry] = [:]
-        while sqlite3_step(stmt) == SQLITE_ROW {
+        var stepRC = sqlite3_step(stmt)
+        while stepRC == SQLITE_ROW {
             let idx = Int(sqlite3_column_int64(stmt, 0))
-            guard let bytes = sqlite3_column_blob(stmt, 1) else { continue }
-            let length = Int(sqlite3_column_bytes(stmt, 1))
-            guard length > 0 else { continue }
-            let stepType: Int? = (hasStepTypeCols && sqlite3_column_type(stmt, 2) != SQLITE_NULL)
-                ? Int(sqlite3_column_int64(stmt, 2))
-                : nil
-            let stepStatus: Int? = (hasStepTypeCols && sqlite3_column_type(stmt, 3) != SQLITE_NULL)
-                ? Int(sqlite3_column_int64(stmt, 3))
-                : nil
-            let blob = Data(bytes: bytes, count: length)
-            if let decoded = decodeStepMetadata(blob, stepIndex: idx, stepType: stepType, stepStatus: stepStatus) {
-                results[idx] = decoded
+            if let bytes = sqlite3_column_blob(stmt, 1) {
+                let length = Int(sqlite3_column_bytes(stmt, 1))
+                if length > 0 {
+                    let stepType: Int? = (hasStepTypeCols && sqlite3_column_type(stmt, 2) != SQLITE_NULL)
+                        ? Int(sqlite3_column_int64(stmt, 2))
+                        : nil
+                    let stepStatus: Int? = (hasStepTypeCols && sqlite3_column_type(stmt, 3) != SQLITE_NULL)
+                        ? Int(sqlite3_column_int64(stmt, 3))
+                        : nil
+                    let blob = Data(bytes: bytes, count: length)
+                    if let decoded = decodeStepMetadata(blob, stepIndex: idx, stepType: stepType, stepStatus: stepStatus) {
+                        results[idx] = decoded
+                    }
+                }
             }
+            stepRC = sqlite3_step(stmt)
         }
         sqlite3_finalize(stmt)
+        // Propagate SQLITE_BUSY / SQLITE_LOCKED / I/O errors as `nil` so `readStepTelemetry` falls back to `immutable=1`
+        guard stepRC == SQLITE_DONE else {
+            return nil
+        }
 
         // Optional fallback enrichment from `gen_metadata` (fields 1.11 = TTFT duration, 1.12 = stream decode duration)
         var genStmt: OpaquePointer?
@@ -271,57 +279,54 @@ public enum AntigravityTelemetryReader {
         var textTokens: Int? = nil
 
         var cursor = ProtobufCursor(data: data)
-        while cursor.hasMore {
+        outer: while cursor.hasMore {
             guard let (fieldNumber, wireType) = cursor.readTag() else { break }
             switch (fieldNumber, wireType) {
             case (1, 2):
-                if let sub = cursor.readLengthDelimited() {
-                    startSec = decodeProtobufTimestamp(sub)
-                }
+                guard let sub = cursor.readLengthDelimited() else { break outer }
+                startSec = decodeProtobufTimestamp(sub)
             case (6, 2):
-                if let sub = cursor.readLengthDelimited() {
-                    firstSec = decodeProtobufTimestamp(sub)
-                }
+                guard let sub = cursor.readLengthDelimited() else { break outer }
+                firstSec = decodeProtobufTimestamp(sub)
             case (7, 2):
-                if let sub = cursor.readLengthDelimited() {
-                    endSec = decodeProtobufTimestamp(sub)
-                }
+                guard let sub = cursor.readLengthDelimited() else { break outer }
+                endSec = decodeProtobufTimestamp(sub)
             case (9, 2):
-                if let sub = cursor.readLengthDelimited() {
-                    var u = ProtobufCursor(data: sub)
-                    while u.hasMore {
-                        guard let (uField, uWire) = u.readTag() else { break }
-                        if uWire == 0, let val = u.readVarint() {
-                            let iv = Int(truncatingIfNeeded: val)
-                            switch uField {
-                            case 1:
-                                if iv > 0 { modelEnumId = iv }
-                            case 2: inputTokens = max(0, iv)
-                            case 3: outputTokens = max(0, iv)
-                            case 4: cacheWriteTokens = max(0, iv)
-                            case 5: cacheReadTokens = max(0, iv)
-                            case 9: reasoningTokens = max(0, iv)
-                            case 10: textTokens = max(0, iv)
-                            default: break
-                            }
-                        } else if uWire == 2, let sData = u.readLengthDelimited() {
-                            if uField == 7, let rid = decodeResponseIdString(sData) {
-                                responseId = rid
-                            } else if (uField == 11 || uField == 12), fallbackResponseId == nil, let rid = decodeResponseIdString(sData) {
-                                fallbackResponseId = rid
-                            }
-                        } else {
-                            if !u.skipField(wireType: uWire) { break }
+                guard let sub = cursor.readLengthDelimited() else { break outer }
+                var u = ProtobufCursor(data: sub)
+                while u.hasMore {
+                    guard let (uField, uWire) = u.readTag() else { break }
+                    if uWire == 0, let val = u.readVarint() {
+                        let iv = Int(truncatingIfNeeded: val)
+                        switch uField {
+                        case 1:
+                            if iv > 0 { modelEnumId = iv }
+                        case 2: inputTokens = max(0, iv)
+                        case 3: outputTokens = max(0, iv)
+                        case 4: cacheWriteTokens = max(0, iv)
+                        case 5: cacheReadTokens = max(0, iv)
+                        case 9: reasoningTokens = max(0, iv)
+                        case 10: textTokens = max(0, iv)
+                        default: break
                         }
+                    } else if uWire == 2, let sData = u.readLengthDelimited() {
+                        if uField == 7, let rid = decodeResponseIdString(sData) {
+                            responseId = rid
+                        } else if (uField == 11 || uField == 12), fallbackResponseId == nil, let rid = decodeResponseIdString(sData) {
+                            fallbackResponseId = rid
+                        }
+                    } else {
+                        if !u.skipField(wireType: uWire) { break }
                     }
                 }
             case (35, 2):
-                if let sData = cursor.readLengthDelimited(), fallbackResponseId == nil, let rid = decodeResponseIdString(sData) {
+                guard let sData = cursor.readLengthDelimited() else { break outer }
+                if fallbackResponseId == nil, let rid = decodeResponseIdString(sData) {
                     fallbackResponseId = rid
                 }
             default:
                 if !cursor.skipField(wireType: wireType) {
-                    break
+                    break outer
                 }
             }
         }
@@ -450,8 +455,8 @@ private struct ProtobufCursor {
 
     mutating func readLengthDelimited() -> Data? {
         guard let lenRaw = readVarint() else { return nil }
-        let len = Int(truncatingIfNeeded: lenRaw)
-        guard len >= 0, offset + len <= bytes.count else { return nil }
+        guard offset <= bytes.count, lenRaw <= UInt64(bytes.count - offset) else { return nil }
+        let len = Int(lenRaw)
         let slice = Data(bytes[offset..<(offset + len)])
         offset += len
         return slice

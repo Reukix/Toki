@@ -331,6 +331,7 @@ struct CommandPaletteOverlay: View {
             guard !trimmed.isEmpty else {
                 ftsHits = []
                 isSearchingFTS = false
+                selectedIndex = min(selectedIndex, max(0, flatItems.count - 1))
                 return
             }
             isSearchingFTS = true
@@ -340,6 +341,14 @@ struct CommandPaletteOverlay: View {
             guard !Task.isCancelled else { return }
             ftsHits = hits
             isSearchingFTS = false
+            selectedIndex = min(selectedIndex, max(0, flatItems.count - 1))
+        }
+        .onChange(of: flatItems.count) { _, newCount in
+            if newCount == 0 {
+                selectedIndex = 0
+            } else if selectedIndex >= newCount {
+                selectedIndex = newCount - 1
+            }
         }
         .onKeyPress(.escape) {
             close()

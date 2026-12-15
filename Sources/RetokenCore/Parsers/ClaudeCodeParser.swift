@@ -37,7 +37,9 @@ public struct ClaudeCodeParser: AgentSessionParser {
                 let modifiedAt = values?.contentModificationDate ?? Date()
 
                 // Relative path structure: <encoded-project>/<session>.jsonl or <encoded-project>/<parent>/subagents/agent-xxx.jsonl
-                let relPath = path.hasPrefix(root + "/") ? String(path.dropFirst(root.count + 1)) : fileName
+                let normalizedRoot = rootURL.path
+                let rootPrefix = normalizedRoot.hasSuffix("/") ? normalizedRoot : normalizedRoot + "/"
+                let relPath = path.hasPrefix(rootPrefix) ? String(path.dropFirst(rootPrefix.count)) : fileName
                 let components = relPath.split(separator: "/").map(String.init)
                 let projectHint = components.first.map(ParserUtilities.decodeClaudeProjectFolder)
                 let isSubagent = components.contains("subagents") || fileName.hasPrefix("agent-")
@@ -119,9 +121,12 @@ public struct ClaudeCodeParser: AgentSessionParser {
                 if updatedAt == nil || ts > updatedAt! { updatedAt = ts }
             }
 
+            if let sidechain = json["isSidechain"] as? Bool, sidechain {
+                isSidechain = true
+            }
             if let sid = json["sessionId"] as? String, !sid.isEmpty {
-                if file.isSubagentHint {
-                    if parentSessionId == nil {
+                if file.isSubagentHint || isSidechain {
+                    if parentSessionId == nil && sid != file.sessionIdHint {
                         parentSessionId = sid
                     }
                 } else {
@@ -133,9 +138,6 @@ public struct ClaudeCodeParser: AgentSessionParser {
             }
             if gitBranch == nil, let branch = json["gitBranch"] as? String, !branch.isEmpty {
                 gitBranch = branch
-            }
-            if let sidechain = json["isSidechain"] as? Bool, sidechain {
-                isSidechain = true
             }
 
             if type == "summary" {
@@ -313,6 +315,21 @@ public struct ClaudeCodeParser: AgentSessionParser {
         let effectiveProjectPath = projectPath ?? file.projectHint
         let projectName = ParserUtilities.projectName(from: effectiveProjectPath)
 
+        // Subagents/sidechains can share a parent's sessionId or reuse identical filenames across different parents,
+        // so derive the unique session key BEFORE building usageEvents (keeping UsageEvent.sessionId == SessionSummary.sessionId).
+        let uniqueSessionKey: String = {
+            if file.isSubagentHint || isSidechain {
+                if let parent = parentSessionId, !parent.isEmpty, parent != file.sessionIdHint {
+                    return "\(parent):\(file.sessionIdHint)"
+                }
+                if sessionId != file.sessionIdHint {
+                    return "\(sessionId):\(file.sessionIdHint)"
+                }
+                return file.sessionIdHint
+            }
+            return sessionId
+        }()
+
         var totalUsage = TokenUsage.zero
         var modelCounts: [String: Int] = [:]
         var usageEvents: [UsageEvent] = []
@@ -353,10 +370,10 @@ public struct ClaudeCodeParser: AgentSessionParser {
 
             usageEvents.append(
                 UsageEvent(
-                    id: "\(source.rawValue):\(sessionId):\(turn.id)",
+                    id: "\(source.rawValue):\(uniqueSessionKey):\(turn.id)",
                     timestamp: turn.timestamp,
                     source: source,
-                    sessionId: sessionId,
+                    sessionId: uniqueSessionKey,
                     model: turn.model,
                     projectName: projectName,
                     usage: turn.usage,
@@ -381,8 +398,6 @@ public struct ClaudeCodeParser: AgentSessionParser {
         let finalStarted = startedAt ?? file.modifiedAt
         let finalUpdated = updatedAt ?? file.modifiedAt
 
-        // Subagents can share a parent's sessionId, so keep unique ID per file when subagent
-        let uniqueSessionKey = file.isSubagentHint ? "\(sessionId):\(file.sessionIdHint)" : sessionId
         let sortedToolStats = toolCounts.map { SessionToolStat(name: $0.key, callCount: $0.value.calls, errorCount: $0.value.errors) }
             .sorted { lhs, rhs in
                 if lhs.callCount != rhs.callCount { return lhs.callCount > rhs.callCount }

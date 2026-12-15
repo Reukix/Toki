@@ -190,15 +190,22 @@ public enum UsageTimeRange: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    /// Exclusive upper bound for timestamp filtering (`nil` for open-ended presets through "now").
+    /// Exclusive upper bound for timestamp filtering (`nil` only for `.allTime`).
     public func exclusiveEndDate(
         relativeTo now: Date,
         calendar: Calendar = .current,
         customRange: CustomDateRange? = nil
     ) -> Date? {
-        guard self == .custom else { return nil }
-        let resolved = customRange ?? CustomDateRange.defaultRange(relativeTo: now, calendar: calendar)
-        return resolved.inclusiveInterval(calendar: calendar).exclusiveEnd
+        switch self {
+        case .today, .last7Days, .last30Days:
+            let startOfToday = calendar.startOfDay(for: now)
+            return calendar.date(byAdding: .day, value: 1, to: startOfToday)
+        case .allTime:
+            return nil
+        case .custom:
+            let resolved = customRange ?? CustomDateRange.defaultRange(relativeTo: now, calendar: calendar)
+            return resolved.inclusiveInterval(calendar: calendar).exclusiveEnd
+        }
     }
 
     /// Start-of-day of the final inclusive calendar day covered by this time range.
@@ -502,8 +509,10 @@ public struct AnalyticsSnapshot: Sendable {
     ) -> String {
         let df = ISO8601DateFormatter()
         df.formatOptions = [.withFullDate]
+        df.timeZone = calendar.timeZone
         let hf = DateFormatter()
         hf.locale = Locale(identifier: "en_US_POSIX")
+        hf.timeZone = calendar.timeZone
         hf.dateFormat = "yyyy-MM-dd HH:00"
 
         var lines: [String] = []
@@ -695,7 +704,7 @@ public enum UsageAnalyticsEngine {
         var recentHourTokens = 0
 
         var dayBuckets: [Date: DayBucket] = [:]
-        var hourBuckets: [Int: DayBucket] = [:]
+        var hourBuckets: [Date: DayBucket] = [:]
         var agentAcc: [AgentSource: AgentAcc] = [:]
         var modelAcc: [String: ModelAcc] = [:]
         var projectAcc: [String: ProjectAcc] = [:]
@@ -764,7 +773,7 @@ public enum UsageAnalyticsEngine {
             cost: Double,
             savings: Double,
             day: Date,
-            hour: Int?,
+            hourStart: Date?,
             speed: Double?,
             decodeOrDuration: Double?
         ) {
@@ -817,8 +826,8 @@ public enum UsageAnalyticsEngine {
             }
             dayBuckets[day] = dBucket
 
-            if trackHourly, let hour {
-                var hBucket = hourBuckets[hour] ?? DayBucket()
+            if trackHourly, let hourStart {
+                var hBucket = hourBuckets[hourStart] ?? DayBucket()
                 hBucket.usage += event.usage
                 hBucket.costUSD += cost
                 hBucket.tokensBySource[event.source, default: 0] += event.usage.totalTokens
@@ -827,7 +836,7 @@ public enum UsageAnalyticsEngine {
                 if !session.isSubagent {
                     hBucket.sessionIds.insert(session.id)
                 }
-                hourBuckets[hour] = hBucket
+                hourBuckets[hourStart] = hBucket
             }
 
             var aAcc = agentAcc[event.source] ?? AgentAcc()
@@ -888,22 +897,33 @@ public enum UsageAnalyticsEngine {
             let hourlySeries: [DailyUsagePoint]
             if trackHourly {
                 let baseDay = hourlyBaseDayStart ?? calendar.startOfDay(for: referenceDate)
-                hourlySeries = (0..<24).compactMap { hour -> DailyUsagePoint? in
-                    guard let hourDate = calendar.date(byAdding: .hour, value: hour, to: baseDay) else { return nil }
-                    if let bucket = hourBuckets[hour] {
-                        return DailyUsagePoint(
-                            date: hourDate,
+                let nextDay = calendar.date(byAdding: .day, value: 1, to: baseDay) ?? baseDay.addingTimeInterval(86_400)
+                var points: [DailyUsagePoint] = []
+                points.reserveCapacity(25)
+                var cursor = baseDay
+                while cursor < nextDay && points.count < 26 {
+                    let interval = calendar.dateInterval(of: .hour, for: cursor)
+                    let slotStart = interval?.start ?? cursor
+                    if let bucket = hourBuckets[slotStart] {
+                        points.append(DailyUsagePoint(
+                            date: slotStart,
                             usage: bucket.usage,
                             costUSD: bucket.costUSD,
                             tokensBySource: bucket.tokensBySource,
                             costBySource: bucket.costBySource,
                             turnCount: bucket.turnCount,
                             sessionCount: bucket.sessionIds.count
-                        )
+                        ))
                     } else {
-                        return DailyUsagePoint(date: hourDate)
+                        points.append(DailyUsagePoint(date: slotStart))
+                    }
+                    if let nextHour = interval?.end, nextHour > cursor {
+                        cursor = nextHour
+                    } else {
+                        cursor = cursor.addingTimeInterval(3600)
                     }
                 }
+                hourlySeries = points
             } else {
                 hourlySeries = []
             }
@@ -1101,8 +1121,8 @@ public enum UsageAnalyticsEngine {
                 let needsTodayHour = todayAcc.isInRange(event.timestamp)
                 let needsCustomHour = customAcc?.trackHourly == true && customAcc?.isInRange(event.timestamp) == true
                 let needsFilteredHour = matchesFilter && filteredAcc?.trackHourly == true && filteredAcc?.isInRange(event.timestamp) == true
-                let hour: Int? = (needsTodayHour || needsCustomHour || needsFilteredHour)
-                    ? calendar.component(.hour, from: event.timestamp)
+                let hourStart: Date? = (needsTodayHour || needsCustomHour || needsFilteredHour)
+                    ? calendar.dateInterval(of: .hour, for: event.timestamp)?.start
                     : nil
 
                 if computeHeatmap {
@@ -1116,20 +1136,20 @@ public enum UsageAnalyticsEngine {
                 }
 
                 if todayAcc.needsEvent(at: event.timestamp) {
-                    todayAcc.addEvent(event, session: session, cost: cost, savings: savings, day: day, hour: needsTodayHour ? hour : nil, speed: speed, decodeOrDuration: decodeOrDur)
+                    todayAcc.addEvent(event, session: session, cost: cost, savings: savings, day: day, hourStart: needsTodayHour ? hourStart : nil, speed: speed, decodeOrDuration: decodeOrDur)
                 }
                 if last7Acc.needsEvent(at: event.timestamp) {
-                    last7Acc.addEvent(event, session: session, cost: cost, savings: savings, day: day, hour: nil, speed: speed, decodeOrDuration: decodeOrDur)
+                    last7Acc.addEvent(event, session: session, cost: cost, savings: savings, day: day, hourStart: nil, speed: speed, decodeOrDuration: decodeOrDur)
                 }
                 if last30Acc.needsEvent(at: event.timestamp) {
-                    last30Acc.addEvent(event, session: session, cost: cost, savings: savings, day: day, hour: nil, speed: speed, decodeOrDuration: decodeOrDur)
+                    last30Acc.addEvent(event, session: session, cost: cost, savings: savings, day: day, hourStart: nil, speed: speed, decodeOrDuration: decodeOrDur)
                 }
-                allTimeAcc.addEvent(event, session: session, cost: cost, savings: savings, day: day, hour: nil, speed: speed, decodeOrDuration: decodeOrDur)
+                allTimeAcc.addEvent(event, session: session, cost: cost, savings: savings, day: day, hourStart: nil, speed: speed, decodeOrDuration: decodeOrDur)
                 if customAcc?.needsEvent(at: event.timestamp) == true {
-                    customAcc?.addEvent(event, session: session, cost: cost, savings: savings, day: day, hour: needsCustomHour ? hour : nil, speed: speed, decodeOrDuration: decodeOrDur)
+                    customAcc?.addEvent(event, session: session, cost: cost, savings: savings, day: day, hourStart: needsCustomHour ? hourStart : nil, speed: speed, decodeOrDuration: decodeOrDur)
                 }
                 if matchesFilter, filteredAcc?.needsEvent(at: event.timestamp) == true {
-                    filteredAcc?.addEvent(event, session: session, cost: cost, savings: savings, day: day, hour: needsFilteredHour ? hour : nil, speed: speed, decodeOrDuration: decodeOrDur)
+                    filteredAcc?.addEvent(event, session: session, cost: cost, savings: savings, day: day, hourStart: needsFilteredHour ? hourStart : nil, speed: speed, decodeOrDuration: decodeOrDur)
                 }
             }
             sessionCostsUSD[session.id] = thisSessionCost
@@ -1240,10 +1260,10 @@ public enum UsageAnalyticsEngine {
                     let savings = inRange ? resolvedRate.cacheSavingsUSD(for: event.usage) : 0
                     let speed = event.outputTokensPerSecond
                     let decodeOrDur: Double? = speed != nil ? (event.decodeDurationSeconds ?? event.durationSeconds) : nil
-                    let hour: Int? = (acc.trackHourly && inRange)
-                        ? calendar.component(.hour, from: event.timestamp)
+                    let hourStart: Date? = (acc.trackHourly && inRange)
+                        ? calendar.dateInterval(of: .hour, for: event.timestamp)?.start
                         : nil
-                    acc.addEvent(event, session: session, cost: cost, savings: savings, day: day, hour: hour, speed: speed, decodeOrDuration: decodeOrDur)
+                    acc.addEvent(event, session: session, cost: cost, savings: savings, day: day, hourStart: hourStart, speed: speed, decodeOrDuration: decodeOrDur)
                 }
             }
         }

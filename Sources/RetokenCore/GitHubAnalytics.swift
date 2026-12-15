@@ -496,6 +496,30 @@ public struct LocalGitSummary: Codable, Hashable, Sendable {
         daysByDateKey[GitHubActivitySnapshot.dateKey(for: date, calendar: calendar)]
     }
 
+    /// Resolves the matching local git repository preferring exact `repoRoot` path containment
+    /// before falling back to `projectsByName` lookup (handles multiple repos sharing a directory basename).
+    public func project(matchingProjectPath path: String?, projectName: String) -> LocalGitProjectStats? {
+        if let rawPath = path, !rawPath.isEmpty {
+            let normPath = (rawPath as NSString).standardizingPath
+            var bestMatch: LocalGitProjectStats? = nil
+            for proj in projectsByName.values {
+                let normRoot = (proj.repoRoot as NSString).standardizingPath
+                if normPath == normRoot || normPath.hasPrefix(normRoot + "/") {
+                    if bestMatch == nil || normRoot.count > bestMatch!.repoRoot.count {
+                        bestMatch = proj
+                    }
+                }
+            }
+            if let bestMatch { return bestMatch }
+        }
+        if let direct = projectsByName[projectName] {
+            return direct
+        }
+        return projectsByName.values.first {
+            URL(fileURLWithPath: $0.repoRoot).lastPathComponent == projectName
+        }
+    }
+
     public func totals(
         in timeRange: UsageTimeRange,
         customRange: CustomDateRange? = nil,
@@ -542,8 +566,22 @@ public enum LocalGitScanner {
         var mergedDays: [String: LocalGitDayStats] = [:]
         var allRecentCommits: [GitHubCommitItem] = []
 
+        // Detect repos sharing the same directory basename (e.g. ~/work/app vs ~/personal/app)
+        // and disambiguate keys as `<parent>/<basename>` (or full path) so no scanned repo is dropped.
+        var nameCounts: [String: Int] = [:]
         for proj in scannedProjects {
-            projectsByName[proj.projectName] = proj
+            nameCounts[proj.projectName, default: 0] += 1
+        }
+
+        for var proj in scannedProjects.sorted(by: { $0.repoRoot < $1.repoRoot }) {
+            var key = proj.projectName
+            if (nameCounts[proj.projectName] ?? 0) > 1 {
+                let parent = URL(fileURLWithPath: proj.repoRoot).deletingLastPathComponent().lastPathComponent
+                let candidate = parent.isEmpty || parent == "/" ? proj.repoRoot : "\(parent)/\(proj.projectName)"
+                key = projectsByName[candidate] == nil ? candidate : proj.repoRoot
+                proj.projectName = key
+            }
+            projectsByName[key] = proj
             allRecentCommits.append(contentsOf: proj.recentCommits)
             for (dateKey, day) in proj.daysByDateKey {
                 var acc = mergedDays[dateKey] ?? LocalGitDayStats(dateKey: dateKey)
@@ -780,7 +818,7 @@ public enum LocalGitScanner {
                 return nil
             }
             if let data = stdinText.data(using: .utf8) {
-                inPipe.fileHandleForWriting.write(data)
+                try? inPipe.fileHandleForWriting.write(contentsOf: data)
             }
             try? inPipe.fileHandleForWriting.close()
         } else {
@@ -1244,7 +1282,7 @@ public actor GitHubClient {
                 }
                 """
                 let uData = try await executeGraphQL(query: userQuery, variables: variables, token: token)
-                snapshot = try Self.parseGraphQLResponse(uData, requestedUsername: requested)
+                snapshot = try Self.parseGraphQLResponse(uData, requestedUsername: requested, includesPrivate: false)
             } else {
                 snapshot = viewerSnap
             }
@@ -1276,13 +1314,15 @@ public actor GitHubClient {
             """
             let leanQuery: String
             if let username, !username.isEmpty {
+                isViewerQuery = false
                 variables["login"] = username
                 leanQuery = "query($login: String!, $from: DateTime!, $to: DateTime!) { user(login: $login) { \(coreFields) } }"
             } else {
+                isViewerQuery = true
                 leanQuery = "query($from: DateTime!, $to: DateTime!) { viewer { \(coreFields) } }"
             }
             let leanData = try await executeGraphQL(query: leanQuery, variables: variables, token: token)
-            snapshot = try Self.parseGraphQLResponse(leanData, requestedUsername: username)
+            snapshot = try Self.parseGraphQLResponse(leanData, requestedUsername: username, includesPrivate: isViewerQuery)
             snapshot.scopeLimited = true
         }
 
@@ -1370,7 +1410,12 @@ public actor GitHubClient {
         return data
     }
 
-    public static func parseGraphQLResponse(_ data: Data, requestedUsername: String? = nil, referenceDate: Date = Date()) throws -> GitHubActivitySnapshot {
+    public static func parseGraphQLResponse(
+        _ data: Data,
+        requestedUsername: String? = nil,
+        includesPrivate: Bool = true,
+        referenceDate: Date = Date()
+    ) throws -> GitHubActivitySnapshot {
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let dataObj = root["data"] as? [String: Any] else {
             throw GitHubClientError.invalidResponse
@@ -1533,7 +1578,7 @@ public actor GitHubClient {
             avatarURL: avatarURL,
             bio: bio,
             followersCount: followers,
-            includesPrivate: true,
+            includesPrivate: includesPrivate,
             totalContributions: total,
             totalCommitContributions: commitTotal,
             totalPRContributions: prs,

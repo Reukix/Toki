@@ -82,9 +82,10 @@ public struct AntigravityParser: AgentSessionParser {
 
         var startedAt: Date? = nil
         var updatedAt: Date? = nil
-        var messageCount = 0
-        var toolCallCount = 0
-        var toolCounts: [String: (calls: Int, errors: Int)] = [:]
+        var seenUserSteps = Set<Int>()
+        var seenPlannerContentSteps = Set<Int>()
+        var plannerToolsByStep: [Int: [String]] = [:]
+        var toolErrorsByGenericStep: [Int: String] = [:]
         var invokedSkillsSet = Set<String>()
         var touchedFilesList: [String] = []
         var touchedFilesSet = Set<String>()
@@ -135,13 +136,23 @@ public struct AntigravityParser: AgentSessionParser {
             }
             if !lastPlannerToolKeys.isEmpty
                 && ParserUtilities.containsASCII(bytes, needle: "GENERIC")
-                && (ParserUtilities.containsASCII(bytes, needle: "exited with code ")
-                    || ParserUtilities.containsASCII(bytes, needle: "Exit code: ")
-                    || ParserUtilities.containsASCII(bytes, needle: "Error:")
-                    || ParserUtilities.containsASCII(bytes, needle: "error:")
+                && (ParserUtilities.containsASCII(bytes, needle: "exited with code")
+                    || ParserUtilities.containsASCII(bytes, needle: "Exit code")
+                    || ParserUtilities.containsASCII(bytes, needle: "exit code")
+                    || ParserUtilities.containsASCII(bytes, needle: "Error")
+                    || ParserUtilities.containsASCII(bytes, needle: "error")
+                    || ParserUtilities.containsASCII(bytes, needle: "ERROR")
                     || ParserUtilities.containsASCII(bytes, needle: "failed")
                     || ParserUtilities.containsASCII(bytes, needle: "Failed")
-                    || ParserUtilities.containsASCII(bytes, needle: "Permission denied")) {
+                    || ParserUtilities.containsASCII(bytes, needle: "FAILED")
+                    || ParserUtilities.containsASCII(bytes, needle: "fatal")
+                    || ParserUtilities.containsASCII(bytes, needle: "Fatal")
+                    || ParserUtilities.containsASCII(bytes, needle: "FATAL")
+                    || ParserUtilities.containsASCII(bytes, needle: "denied")
+                    || ParserUtilities.containsASCII(bytes, needle: "Denied")
+                    || ParserUtilities.containsASCII(bytes, needle: "No such file")
+                    || ParserUtilities.containsASCII(bytes, needle: "no such file")
+                    || ParserUtilities.containsASCII(bytes, needle: "is_error")) {
                 return true
             }
             return false
@@ -178,7 +189,7 @@ public struct AntigravityParser: AgentSessionParser {
                 if let rawContent = json["content"] as? String {
                     let cleaned = Self.extractUserRequestText(rawContent)
                     if !cleaned.isEmpty {
-                        messageCount += 1
+                        seenUserSteps.insert(stepIndex)
                         if firstUserPrompt == nil {
                             firstUserPrompt = cleaned
                         }
@@ -222,9 +233,7 @@ public struct AntigravityParser: AgentSessionParser {
                     } else {
                         toolKey = lastPlannerToolKeys[0]
                     }
-                    var entry = toolCounts[toolKey] ?? (0, 0)
-                    entry.errors += 1
-                    toolCounts[toolKey] = entry
+                    toolErrorsByGenericStep[stepIndex] = toolKey
                 }
             } else if type == "PLANNER_RESPONSE" {
                 let model = (json["model"] as? String) ?? "gemini"
@@ -241,11 +250,10 @@ public struct AntigravityParser: AgentSessionParser {
                 )
 
                 if let content = json["content"] as? String, !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    messageCount += 1
+                    seenPlannerContentSteps.insert(stepIndex)
                 }
 
                 if let calls = json["tool_calls"] as? [[String: Any]] {
-                    toolCallCount += calls.count
                     var stepToolKeys: [String] = []
                     stepToolKeys.reserveCapacity(calls.count)
                     for call in calls {
@@ -256,9 +264,6 @@ public struct AntigravityParser: AgentSessionParser {
                         }
                         let key = ParserUtilities.canonicalToolKey(rawName: rawName, arguments: args)
                         stepToolKeys.append(key)
-                        var entry = toolCounts[key] ?? (0, 0)
-                        entry.calls += 1
-                        toolCounts[key] = entry
 
                         if let skill = ParserUtilities.detectInvokedSkill(rawName: rawName, arguments: args) {
                             invokedSkillsSet.insert(skill)
@@ -277,11 +282,14 @@ public struct AntigravityParser: AgentSessionParser {
                             inferredProjectPath = pathCandidate
                         }
                     }
+                    plannerToolsByStep[stepIndex] = stepToolKeys
                     lastPlannerStepIndex = stepIndex
                     lastPlannerToolKeys = stepToolKeys
                 } else {
-                    lastPlannerStepIndex = nil
-                    lastPlannerToolKeys = []
+                    if plannerToolsByStep[stepIndex] == nil {
+                        lastPlannerStepIndex = nil
+                        lastPlannerToolKeys = []
+                    }
                 }
 
                 let rawStatus = (json["status"] as? String ?? "DONE").uppercased()
@@ -295,14 +303,17 @@ public struct AntigravityParser: AgentSessionParser {
                 }
 
                 let telemetry = stepTelemetry[stepIndex]
+                let mergedInput = max(inputTokens, telemetry?.inputTokens ?? 0)
+                let mergedCacheRead = max(cacheRead, telemetry?.cacheReadTokens ?? 0)
+                let mergedOutput = max(outputTokens, telemetry?.outputTokens ?? 0)
                 let mergedReasoning = max(reasoningTokens, telemetry?.reasoningTokens ?? 0)
                 let mergedCacheWrite = max(cacheWrite, telemetry?.cacheWriteTokens ?? 0)
 
                 let stepUsage = TokenUsage(
-                    inputTokens: inputTokens,
-                    cacheReadTokens: cacheRead,
+                    inputTokens: mergedInput,
+                    cacheReadTokens: mergedCacheRead,
                     cacheWriteTokens: mergedCacheWrite,
-                    outputTokens: outputTokens,
+                    outputTokens: mergedOutput,
                     reasoningTokens: mergedReasoning
                 )
 
@@ -394,6 +405,23 @@ public struct AntigravityParser: AgentSessionParser {
                     compactionTrigger: isCheckpoint ? "auto" : nil
                 )
             }
+        }
+
+        let messageCount = seenUserSteps.count + seenPlannerContentSteps.count
+        var toolCallCount = 0
+        var toolCounts: [String: (calls: Int, errors: Int)] = [:]
+        for keys in plannerToolsByStep.values {
+            toolCallCount += keys.count
+            for key in keys {
+                var entry = toolCounts[key] ?? (0, 0)
+                entry.calls += 1
+                toolCounts[key] = entry
+            }
+        }
+        for key in toolErrorsByGenericStep.values {
+            var entry = toolCounts[key] ?? (0, 0)
+            entry.errors += 1
+            toolCounts[key] = entry
         }
 
         let sortedSteps = usageByStep.values.sorted { $0.stepIndex < $1.stepIndex }
@@ -499,9 +527,26 @@ public struct AntigravityParser: AgentSessionParser {
 
     public func parseTranscript(filePath: String, sessionId: String) throws -> SessionTranscript {
         var messages: [TranscriptMessage] = []
+        var messageIndexById: [String: Int] = [:]
         var lastToolNames: [String] = []
         var toolResultCursor = 0
         var pendingAssistantIndex: Int? = nil
+
+        @discardableResult
+        func upsertMessage(_ msg: TranscriptMessage) -> Int {
+            if let existingIdx = messageIndexById[msg.id] {
+                var updated = msg
+                if updated.durationSeconds == nil {
+                    updated.durationSeconds = messages[existingIdx].durationSeconds
+                }
+                messages[existingIdx] = updated
+                return existingIdx
+            }
+            let idx = messages.count
+            messages.append(msg)
+            messageIndexById[msg.id] = idx
+            return idx
+        }
 
         try ParserUtilities.enumerateJSONLines(at: filePath) { lineIndex, json in
             let type = json["type"] as? String ?? ""
@@ -527,7 +572,7 @@ public struct AntigravityParser: AgentSessionParser {
                 let cleaned = Self.extractUserRequestText(rawContent)
                 let attachments = Self.extractAttachments(from: json, rawContent: rawContent, stepIndex: stepIndex)
                 if !cleaned.isEmpty || !attachments.isEmpty {
-                    messages.append(
+                    upsertMessage(
                         TranscriptMessage(
                             id: "ag-u-\(stepIndex)",
                             role: .user,
@@ -580,7 +625,7 @@ public struct AntigravityParser: AgentSessionParser {
                 let plannerAttachments = Self.extractAttachments(from: json, rawContent: "", stepIndex: stepIndex)
                 let hasVisible = !(content ?? "").isEmpty || !(thinking ?? "").isEmpty || !toolCalls.isEmpty || !plannerAttachments.isEmpty
                 if hasVisible {
-                    messages.append(
+                    let storedIdx = upsertMessage(
                         TranscriptMessage(
                             id: "ag-a-\(stepIndex)",
                             role: .assistant,
@@ -594,20 +639,22 @@ public struct AntigravityParser: AgentSessionParser {
                         )
                     )
                     if !parsedUsage.isZero {
-                        pendingAssistantIndex = messages.count - 1
+                        pendingAssistantIndex = storedIdx
                     }
                 }
 
             case "GENERIC":
                 if let rawContent = json["content"] as? String, !rawContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     let toolName: String?
-                    if toolResultCursor < lastToolNames.count {
+                    if let existingIdx = messageIndexById["ag-t-\(stepIndex)"] {
+                        toolName = messages[existingIdx].toolResult?.toolName
+                    } else if toolResultCursor < lastToolNames.count {
                         toolName = lastToolNames[toolResultCursor]
                         toolResultCursor += 1
                     } else {
                         toolName = nil
                     }
-                    messages.append(
+                    upsertMessage(
                         TranscriptMessage(
                             id: "ag-t-\(stepIndex)",
                             role: .tool,
@@ -625,7 +672,7 @@ public struct AntigravityParser: AgentSessionParser {
                 if let rawContent = json["content"] as? String,
                    let subPrompt = Self.extractSubagentPrompt(from: rawContent),
                    !subPrompt.isEmpty {
-                    messages.append(
+                    upsertMessage(
                         TranscriptMessage(
                             id: "ag-sys-\(stepIndex)",
                             role: .system,

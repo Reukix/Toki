@@ -282,10 +282,15 @@ public final class AppState {
     public private(set) var subagentsByParentId: [String: [SessionSummary]] = [:]
 
     // Knowledge Base (Full-Text Search, Bookmarks/Tags/Notes & Global ⌘K Command Palette)
-    public private(set) var knowledgeData: SessionKnowledgeData
+    private var liveKnowledgeData: SessionKnowledgeData
+    private var demoKnowledgeData: SessionKnowledgeData = SessionKnowledgeData()
+    public var knowledgeData: SessionKnowledgeData {
+        useDemoData ? demoKnowledgeData : liveKnowledgeData
+    }
     public private(set) var searchIndexStatus: SearchIndexStatus = .empty
     public var isCommandPalettePresented: Bool = false
     public var pendingSessionScrollTargetId: String? = nil
+    public var pendingSessionScrollTargetSessionId: String? = nil
     public var pendingSessionSearchHighlight: String? = nil
     public private(set) var pendingSessionScrollToken: UInt64 = 0
 
@@ -315,7 +320,12 @@ public final class AppState {
 
     // MARK: - GitHub & Local Git Productivity
     public var githubUsername: String {
-        didSet { UserDefaults.standard.set(githubUsername, forKey: Keys.githubUsername) }
+        didSet {
+            UserDefaults.standard.set(githubUsername, forKey: Keys.githubUsername)
+            if !githubUsername.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                UserDefaults.standard.set(false, forKey: Keys.githubAutoImportSuppressed)
+            }
+        }
     }
     public private(set) var hasGitHubToken: Bool = false
     public private(set) var githubActivity: GitHubActivitySnapshot? = nil
@@ -427,7 +437,7 @@ public final class AppState {
                 if lowest == nil || rem < lowest! {
                     lowest = rem
                 }
-                guard let fc = forecasts[win.id] else { continue }
+                guard let fc = forecasts[win.id], !win.isExpired(at: now) else { continue }
                 let isLow = win.severity(at: now) >= .warning
                 let isUrgentRisk = fc.paceStatus >= .atRisk
                 guard isLow || isUrgentRisk else { continue }
@@ -491,6 +501,15 @@ public final class AppState {
     public private(set) var rangeAllAgentsSnapshot: AnalyticsSnapshot = .empty
     /// Precomputed per-request ledger for the active time range (Magpie-style Requests view).
     public private(set) var requestsLedger: RequestsLedgerSnapshot = .empty
+    public private(set) var requestsLedgerVersion: UInt64 = 0
+    public private(set) var isRequestsLedgerLoading: Bool = false
+
+    public var isRequestsLedgerReadyForCurrentRange: Bool {
+        !isRequestsLedgerStale
+            && !isRequestsLedgerLoading
+            && requestsLedgerTimeRange == timeRange
+            && requestsLedgerCustomRange == activeCustomDateRange
+    }
     /// Precomputed USD cost per session ID so SessionsView / MenuBarPopover never re-iterate thousands of usageEvents on the main thread.
     public private(set) var sessionCostsUSD: [String: Double] = [:]
     public private(set) var todaySnapshot: AnalyticsSnapshot = .empty
@@ -590,17 +609,32 @@ public final class AppState {
     public private(set) var launchAtLogin: Bool = false
     public private(set) var launchAtLoginError: String? = nil
 
+    private actor KnowledgeSaveQueue {
+        func persist(_ data: SessionKnowledgeData) {
+            SessionKnowledgeStore.save(data)
+        }
+    }
+
     private let store: SessionIndexStore
     private let searchIndex = SessionSearchIndex()
+    private let knowledgeSaveQueue = KnowledgeSaveQueue()
     private let githubClient = GitHubClient()
     private let exchangeRateClient = ExchangeRateClient()
     private let modelsDevClient = ModelsDevPricingClient()
     private let quotaClient = AccountQuotaClient()
-    private let budgetNotifier = BudgetNotifier()
+    private let budgetNotifier: BudgetNotifier
     private let directoryWatcher = DirectoryWatcher()
     private var cachedGitHubToken: String? = nil
     private var autoRefreshTask: Task<Void, Never>?
     private var searchIndexTask: Task<Void, Never>?
+    private var knowledgePersistTask: Task<Void, Never>?
+    private var pendingFTSAnnotationSessionIds: Set<String> = []
+    private var isScanInFlight: Bool = false
+    private var needsRescanAfterCurrent: Bool = false
+    private var pendingRescanNonSilent: Bool = false
+    private var scanGeneration: UInt64 = 0
+    private var searchIndexSyncGeneration: UInt64 = 0
+    private var githubSyncGeneration: UInt64 = 0
     private var lastLocalGitScanAt: Date = .distantPast
     private var lastQuotaAutoRefreshAt: Date = .distantPast
     private var lastQuotaRecomputeAt: Date = .distantPast
@@ -638,6 +672,7 @@ public final class AppState {
         static let autoRefreshSeconds = "toki.autoRefreshSeconds.v1"
         static let preferredTerminalBundleId = "toki.terminal.preferredBundleId.v1"
         static let githubUsername = "toki.github.username.v1"
+        static let githubAutoImportSuppressed = "toki.github.autoImportSuppressed.v1"
         static let budgetSettings = "toki.budget.settings.v1"
         static let autoUpdateExchangeRate = "toki.fx.autoUpdate.v1"
         static let enableOnlineQuotaSync = "toki.quota.onlineSync.v1"
@@ -688,7 +723,8 @@ public final class AppState {
     public init(store: SessionIndexStore = SessionIndexStore()) {
         Self.migrateLegacyStorageAndDefaultsIfNeeded()
         self.store = store
-        self.knowledgeData = SessionKnowledgeStore.load()
+        self.budgetNotifier = BudgetNotifier()
+        self.liveKnowledgeData = SessionKnowledgeStore.load()
         self.sourceConfigs = Self.loadSourceConfigs()
         self.pricing = Self.loadPricing()
         self.githubUsername = UserDefaults.standard.string(forKey: Keys.githubUsername) ?? ""
@@ -1126,18 +1162,37 @@ public final class AppState {
 
     // MARK: - Actions
     public func refresh(silent: Bool = false) async {
-        guard !isScanning else { return }
+        if isScanInFlight {
+            needsRescanAfterCurrent = true
+            if !silent {
+                pendingRescanNonSilent = true
+            }
+            return
+        }
+        isScanInFlight = true
         if !silent {
             isScanning = true
         }
         defer {
+            isScanInFlight = false
             if isScanning {
                 isScanning = false
             }
+            if needsRescanAfterCurrent {
+                let nextSilent = !pendingRescanNonSilent
+                needsRescanAfterCurrent = false
+                pendingRescanNonSilent = false
+                Task { await self.refresh(silent: nextSilent) }
+            }
         }
 
+        let myScanGen = scanGeneration
         let configs = sourceConfigs
         let result = await store.scan(configurations: configs)
+        guard scanGeneration == myScanGen else {
+            needsRescanAfterCurrent = true
+            return
+        }
         let now = Date()
         let currentDayKey = Self.localDayKey(for: now)
         let dayRolledOver = !lastAnalyticsDayKey.isEmpty && lastAnalyticsDayKey != currentDayKey
@@ -1235,13 +1290,19 @@ public final class AppState {
 
     public func refreshGitHub(force: Bool = false) async {
         guard !isSyncingGitHub else { return }
+        let syncGen = githubSyncGeneration
+        isSyncingGitHub = true
+        githubError = nil
+        defer { isSyncingGitHub = false }
 
         // Automatically inherit local `gh` CLI OAuth token (saved 0600 locally, zero Retoken Keychain prompts)
-        // when no private token is configured yet, unlocking private contributions & organization repositories.
-        if (cachedGitHubToken ?? "").isEmpty {
+        // when no private token is configured yet — unless the user explicitly disconnected GitHub.
+        let autoImportSuppressed = UserDefaults.standard.bool(forKey: Keys.githubAutoImportSuppressed)
+        if (cachedGitHubToken ?? "").isEmpty && !autoImportSuppressed {
             let detectedToken = await Task.detached(priority: .utility) {
                 GitHubClient.detectGHCLIToken()
             }.value
+            guard githubSyncGeneration == syncGen else { return }
             if let detectedToken, !detectedToken.isEmpty {
                 _ = KeychainTokenStore.saveToken(detectedToken)
                 cachedGitHubToken = detectedToken
@@ -1259,17 +1320,15 @@ public final class AppState {
             return
         }
 
-        isSyncingGitHub = true
-        githubError = nil
-        defer { isSyncingGitHub = false }
-
         do {
             let snapshot = try await githubClient.fetchActivity(username: githubUsername, token: token)
+            guard githubSyncGeneration == syncGen else { return }
             self.githubActivity = snapshot
             if self.githubUsername.isEmpty {
                 self.githubUsername = snapshot.username
             }
         } catch {
+            guard githubSyncGeneration == syncGen else { return }
             self.githubError = error.localizedDescription
         }
     }
@@ -1281,6 +1340,7 @@ public final class AppState {
             cachedGitHubToken = nil
             hasGitHubToken = false
         } else {
+            UserDefaults.standard.set(false, forKey: Keys.githubAutoImportSuppressed)
             _ = KeychainTokenStore.saveToken(trimmed)
             cachedGitHubToken = trimmed
             hasGitHubToken = true
@@ -1290,13 +1350,16 @@ public final class AppState {
 
     @discardableResult
     public func importTokenFromGHCLI() async -> Bool {
+        UserDefaults.standard.set(false, forKey: Keys.githubAutoImportSuppressed)
         githubError = nil
+        let syncGen = githubSyncGeneration
         isSyncingGitHub = true
         let projectPaths = liveSessions.compactMap(\.projectPath)
         let detected = await Task.detached(priority: .userInitiated) {
             GitHubClient.detectLocalAuth(knownProjectPaths: projectPaths)
         }.value
         isSyncingGitHub = false
+        guard githubSyncGeneration == syncGen else { return false }
 
         if let token = detected.token, !token.isEmpty {
             _ = KeychainTokenStore.saveToken(token)
@@ -1323,6 +1386,8 @@ public final class AppState {
     }
 
     public func disconnectGitHub() async {
+        githubSyncGeneration &+= 1
+        UserDefaults.standard.set(true, forKey: Keys.githubAutoImportSuppressed)
         KeychainTokenStore.deleteToken()
         cachedGitHubToken = nil
         hasGitHubToken = false
@@ -1436,30 +1501,52 @@ public final class AppState {
     }
 
     public func updateNote(_ note: String, for sessionId: String) {
-        mutateAnnotation(for: sessionId) { ann in
+        mutateAnnotation(for: sessionId, debounceMs: 300) { ann in
             ann.note = note
         }
     }
 
-    private func mutateAnnotation(for sessionId: String, _ mutate: (inout SessionAnnotation) -> Void) {
-        var ann = knowledgeData.annotations[sessionId] ?? SessionAnnotation(sessionId: sessionId)
+    private func mutateAnnotation(
+        for sessionId: String,
+        debounceMs: Int = 0,
+        _ mutate: (inout SessionAnnotation) -> Void
+    ) {
+        let base = useDemoData ? demoKnowledgeData : liveKnowledgeData
+        var ann = base.annotations[sessionId] ?? SessionAnnotation(sessionId: sessionId)
         mutate(&ann)
         ann.updatedAt = Date()
-        var next = knowledgeData
+        var next = base
         if ann.isEmpty {
             next.annotations.removeValue(forKey: sessionId)
         } else {
             next.annotations[sessionId] = ann
         }
-        knowledgeData = next
-        recomputeFilteredSessions()
+        if useDemoData {
+            demoKnowledgeData = next
+            recomputeFilteredSessions()
+            return
+        }
 
-        let snapshotToSave = next
-        let updatedAnn = next.annotations[sessionId]
+        liveKnowledgeData = next
+        recomputeFilteredSessions()
+        pendingFTSAnnotationSessionIds.insert(sessionId)
+
+        knowledgePersistTask?.cancel()
+        let saveQueue = knowledgeSaveQueue
         let idx = searchIndex
-        Task.detached(priority: .utility) {
-            SessionKnowledgeStore.save(snapshotToSave)
-            await idx.updateAnnotation(sessionId: sessionId, annotation: updatedAnn)
+        knowledgePersistTask = Task { @MainActor [weak self] in
+            if debounceMs > 0 {
+                try? await Task.sleep(for: .milliseconds(debounceMs))
+            }
+            guard !Task.isCancelled, let self else { return }
+            let snapshotToSave = self.liveKnowledgeData
+            let dirtyIds = self.pendingFTSAnnotationSessionIds
+            self.pendingFTSAnnotationSessionIds.removeAll()
+            let annotationsById = snapshotToSave.annotations
+            await saveQueue.persist(snapshotToSave)
+            for sid in dirtyIds {
+                await idx.updateAnnotation(sessionId: sid, annotation: annotationsById[sid])
+            }
         }
     }
 
@@ -1474,13 +1561,16 @@ public final class AppState {
     public func scheduleSearchIndexSync() {
         guard !useDemoData else { return }
         searchIndexTask?.cancel()
+        searchIndexSyncGeneration &+= 1
+        let syncGen = searchIndexSyncGeneration
         let sessions = liveSessions
-        let annotations = knowledgeData.annotations
+        let annotations = liveKnowledgeData.annotations
         let idx = searchIndex
         searchIndexTask = Task.detached(priority: .utility) { [weak self] in
             let progressHandler: @Sendable (SearchIndexStatus) -> Void = { [weak self] status in
                 Task { @MainActor in
-                    self?.searchIndexStatus = status
+                    guard let self, self.searchIndexSyncGeneration == syncGen else { return }
+                    self.searchIndexStatus = status
                 }
             }
             let finalStatus = await idx.syncIndex(
@@ -1488,8 +1578,10 @@ public final class AppState {
                 annotations: annotations,
                 onProgress: progressHandler
             )
+            guard !Task.isCancelled else { return }
             await MainActor.run {
-                self?.searchIndexStatus = finalStatus
+                guard let self, self.searchIndexSyncGeneration == syncGen else { return }
+                self.searchIndexStatus = finalStatus
             }
         }
     }
@@ -1673,7 +1765,7 @@ public final class AppState {
             pricing: catalog,
             allowCLIProbe: allowNet,
             force: force,
-            targetSource: targetSource,
+            targetSources: pending,
             onProviderUpdated: { [weak self] src, snap in
                 await MainActor.run {
                     guard let self else { return }
@@ -1682,9 +1774,13 @@ public final class AppState {
                 }
             }
         )
-        accountQuotas = updated
+        for src in pending {
+            if let snap = updated[src] {
+                accountQuotas[src] = snap
+            }
+        }
         budgetNotifier.checkQuotaAndResetCardNotifications(
-            snapshots: updated,
+            snapshots: accountQuotas,
             enabled: enableQuotaNotifications
         )
     }
@@ -1832,6 +1928,10 @@ public final class AppState {
     }
 
     public func rebuildIndexFromScratch() async {
+        scanGeneration &+= 1
+        searchIndexSyncGeneration &+= 1
+        searchIndexTask?.cancel()
+        searchIndexTask = nil
         await store.clearCache()
         await searchIndex.clearAll()
         searchIndexStatus = .empty
@@ -1842,12 +1942,12 @@ public final class AppState {
     }
 
     public func loadTranscriptIfNeeded(for session: SessionSummary) async {
+        transcriptError = nil
         if loadedTranscripts[session.id] != nil {
             touchTranscriptLRU(session.id)
             return
         }
         loadingTranscriptId = session.id
-        transcriptError = nil
         defer {
             if loadingTranscriptId == session.id {
                 loadingTranscriptId = nil
@@ -1863,7 +1963,9 @@ public final class AppState {
             let transcript = try await store.loadTranscript(for: session)
             storeTranscriptInLRU(transcript, forKey: session.id)
         } catch {
-            transcriptError = "无法读取日志文件：\(error.localizedDescription)"
+            if selectedSessionId == session.id {
+                transcriptError = "无法读取日志文件：\(error.localizedDescription)"
+            }
         }
     }
 
@@ -1942,8 +2044,13 @@ public final class AppState {
         selectedSessionId = summaryId
         if let scrollToMessageId, !scrollToMessageId.isEmpty {
             pendingSessionScrollTargetId = scrollToMessageId
+            pendingSessionScrollTargetSessionId = summaryId
             pendingSessionSearchHighlight = highlightQuery
             pendingSessionScrollToken &+= 1
+        } else {
+            pendingSessionScrollTargetId = nil
+            pendingSessionScrollTargetSessionId = nil
+            pendingSessionSearchHighlight = nil
         }
     }
 
@@ -1968,12 +2075,14 @@ public final class AppState {
 
     public func updateSourceConfig(_ config: SourceConfiguration) {
         if let idx = sourceConfigs.firstIndex(where: { $0.source == config.source }) {
+            scanGeneration &+= 1
             sourceConfigs[idx] = config
         }
     }
 
     public func resetSourcePaths(for source: AgentSource) {
         if let idx = sourceConfigs.firstIndex(where: { $0.source == source }) {
+            scanGeneration &+= 1
             sourceConfigs[idx].customPaths = []
         }
     }
@@ -2057,6 +2166,7 @@ public final class AppState {
     private func recomputeRequestsLedgerOnly() {
         ledgerGeneration &+= 1
         let gen = ledgerGeneration
+        isRequestsLedgerLoading = true
         let sessions = activeSessions
         let range = timeRange
         let custom = activeCustomDateRange
@@ -2074,7 +2184,9 @@ public final class AppState {
             await MainActor.run {
                 guard let self, self.ledgerGeneration == gen else { return }
                 self.requestsLedger = ledger
+                self.requestsLedgerVersion &+= 1
                 self.isRequestsLedgerStale = false
+                self.isRequestsLedgerLoading = false
                 self.requestsLedgerTimeRange = range
                 self.requestsLedgerCustomRange = custom
             }
@@ -2104,6 +2216,11 @@ public final class AppState {
         let existingAllAgents = cachedAll ?? rangeAllAgentsSnapshot
         let needsAllAgentsRecompute = cachedAll == nil && (includeAllAgents || range == .custom || existingAllAgents.totalUsage.isZero)
         let shouldBuildLedger = includeAllAgents && (selectedTab == .requests || requestsLedgerObserved)
+        if shouldBuildLedger {
+            ledgerGeneration &+= 1
+            isRequestsLedgerLoading = true
+        }
+        let ledgerGen = ledgerGeneration
         let now = Date()
 
         Task.detached(priority: .userInitiated) { [weak self] in
@@ -2157,12 +2274,14 @@ public final class AppState {
                 }
                 self.rangeAllAgentsSnapshot = allAgents
                 self.dashboardSnapshot = dashboard
-                if let ledger {
+                if let ledger, self.ledgerGeneration == ledgerGen {
                     self.requestsLedger = ledger
+                    self.requestsLedgerVersion &+= 1
                     self.isRequestsLedgerStale = false
+                    self.isRequestsLedgerLoading = false
                     self.requestsLedgerTimeRange = range
                     self.requestsLedgerCustomRange = custom
-                } else if includeAllAgents {
+                } else if ledger == nil && includeAllAgents && self.ledgerGeneration == ledgerGen {
                     self.isRequestsLedgerStale = true
                 }
             }
@@ -2184,6 +2303,9 @@ public final class AppState {
         let budgetCfg = budgetSettings
         let shouldNotify = !useDemoData
         let shouldBuildLedger = (selectedTab == .requests || requestsLedgerObserved)
+        if shouldBuildLedger {
+            isRequestsLedgerLoading = true
+        }
         let now = Date()
 
         Task.detached(priority: .userInitiated) { [weak self] in
@@ -2263,10 +2385,12 @@ public final class AppState {
                 }
                 if let ledger, self.ledgerGeneration == ledgerGen {
                     self.requestsLedger = ledger
+                    self.requestsLedgerVersion &+= 1
                     self.isRequestsLedgerStale = false
+                    self.isRequestsLedgerLoading = false
                     self.requestsLedgerTimeRange = range
                     self.requestsLedgerCustomRange = custom
-                } else {
+                } else if ledger == nil && self.ledgerGeneration == ledgerGen {
                     self.isRequestsLedgerStale = true
                 }
                 self.budgetEvaluation = budgetEval

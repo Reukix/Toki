@@ -38,7 +38,9 @@ struct MagpieQuotaProviderCard: View {
     }
 
     var body: some View {
-        let worstPace: QuotaPaceStatus = forecasts.values.map(\.paceStatus).max() ?? .untouched
+        let worstPace: QuotaPaceStatus = snapshot.windows.compactMap { win in
+            win.isExpired(at: now) ? nil : forecasts[win.id]?.paceStatus
+        }.max() ?? .untouched
         let worstPaceTint = NativePalette.paceColor(for: worstPace, scheme: colorScheme)
 
         ContentSurfaceCard(cornerRadius: 16, padding: 16) {
@@ -602,10 +604,14 @@ private struct MagpieQuotaTile: View {
     private var subtle: Color { NativePalette.subtleCaption(for: colorScheme) }
 
     var body: some View {
+        let expired = window.isExpired(at: now)
         let remaining = window.effectiveRemainingPercent(at: now)
         let remInt = Int(remaining.rounded())
-        let pace = forecast?.paceStatus ?? .comfortable
+        let pace: QuotaPaceStatus = expired ? .untouched : (forecast?.paceStatus ?? .comfortable)
         let barColor: Color = {
+            if expired {
+                return NativePalette.quotaColor(for: .normal, scheme: colorScheme)
+            }
             if pace >= .elevated {
                 return NativePalette.paceColor(for: pace, scheme: colorScheme)
             }
@@ -616,6 +622,9 @@ private struct MagpieQuotaTile: View {
         let capacity = forecast?.capacityEstimate
 
         let resetLabel: String = {
+            if expired {
+                return "窗口已重置 · 待刷新"
+            }
             if let reset = window.resetsAt {
                 if !compact {
                     let cd = TokenFormatter.resetCountdown(until: reset, now: now) ?? ""
@@ -627,6 +636,9 @@ private struct MagpieQuotaTile: View {
         }()
 
         let rightInsight: (text: String, tint: Color) = {
+            if expired {
+                return ("已重置", NativePalette.quotaColor(for: .normal, scheme: colorScheme))
+            }
             if let dep = forecast?.estimatedDepletionDate {
                 let eta = TokenFormatter.shortDuration(seconds: max(60, dep.timeIntervalSince(now)))
                     .replacingOccurrences(of: " ", with: "")
@@ -697,8 +709,8 @@ private struct MagpieQuotaTile: View {
 
                 CPAPaceProgressBar(
                     remainingFraction: remaining / 100.0,
-                    projectedFraction: forecast?.projectedRemainingAtReset.map { $0 / 100.0 },
-                    expectedFraction: forecast?.expectedRemainingPercent.map { $0 / 100.0 },
+                    projectedFraction: expired ? nil : forecast?.projectedRemainingAtReset.map { $0 / 100.0 },
+                    expectedFraction: expired ? nil : forecast?.expectedRemainingPercent.map { $0 / 100.0 },
                     tint: barColor,
                     height: 5.5
                 )
@@ -1320,6 +1332,7 @@ struct CPAUnifiedForecastCard: View {
                         turnsText: "\(u.turnCount) 轮",
                         inferredCostText: cap.flatMap { $0.estimatedTotalCostUSD > 0 ? "≈\(pricing.formatCost(usd: $0.estimatedTotalCostUSD, compact: true))" : nil },
                         inferredTokensText: cap?.estimatedTotalTokens.map { "≈\(TokenFormatter.compact($0))" },
+                        emptyInferenceText: "消耗 ≥4% 后推算",
                         isCurrent: true
                     )
                 }
@@ -1336,6 +1349,7 @@ struct CPAUnifiedForecastCard: View {
                         turnsText: "\(rec.turnCount) 轮",
                         inferredCostText: rec.inferredTotalCostUSD.map { "≈\(pricing.formatCost(usd: $0, compact: true))" },
                         inferredTokensText: rec.inferredTotalTokens.map { "≈\(TokenFormatter.compact($0))" },
+                        emptyInferenceText: rec.isLocalOnly ? "未记录官方占比" : "用量不足推算",
                         isCurrent: false
                     )
                 }
@@ -1353,6 +1367,7 @@ struct CPAUnifiedForecastCard: View {
         turnsText: String,
         inferredCostText: String?,
         inferredTokensText: String?,
+        emptyInferenceText: String,
         isCurrent: Bool
     ) -> some View {
         HStack(spacing: 10) {
@@ -1406,7 +1421,7 @@ struct CPAUnifiedForecastCard: View {
                         .font(.system(size: 11, weight: .semibold).monospacedDigit())
                         .foregroundStyle(isCurrent ? costColor : costColor.opacity(0.85))
                 } else {
-                    Text("未记录官方占比")
+                    Text(emptyInferenceText)
                         .font(.system(size: 10))
                         .foregroundStyle(subtle)
                 }

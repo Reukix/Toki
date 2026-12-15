@@ -1014,7 +1014,8 @@ private struct GitHubDualTrendChartCard: View {
     @State private var cachedTotalGH30: Int = 0
 
     private var dataSignature: String {
-        "\(gh.fetchedAt.timeIntervalSinceReferenceDate)|\(last30DaysSnapshot.totalUsage.totalTokens)|\(localGit.scannedAt.timeIntervalSinceReferenceDate)"
+        let costCents = Int((last30DaysSnapshot.totalCostUSD * 100).rounded())
+        return "\(gh.fetchedAt.timeIntervalSinceReferenceDate)|\(last30DaysSnapshot.totalUsage.totalTokens)|\(costCents)|\(pricing.currency.rawValue)|\(pricing.usdToCnyRate)|\(localGit.scannedAt.timeIntervalSinceReferenceDate)"
     }
 
     private func recomputePoints() {
@@ -1239,7 +1240,9 @@ private struct GitHubHeatmapCard: View {
     @State private var monthTicks: [(colIndex: Int, label: String)] = []
 
     private var dataSignature: String {
-        "\(gh.fetchedAt.timeIntervalSinceReferenceDate)|\(cells.count)|\(localGit.scannedAt.timeIntervalSinceReferenceDate)"
+        let totalTokens = cells.reduce(0) { $0 + $1.totalTokens }
+        let totalCostCents = Int((cells.reduce(0.0) { $0 + $1.costUSD } * 100).rounded())
+        return "\(gh.fetchedAt.timeIntervalSinceReferenceDate)|\(cells.count)|\(totalTokens)|\(totalCostCents)|\(pricing.currency.rawValue)|\(localGit.scannedAt.timeIntervalSinceReferenceDate)"
     }
 
     private func rebuildGrid() {
@@ -1477,105 +1480,118 @@ private struct GitHubRepoRowView: View {
     @State private var isHovered = false
 
     var body: some View {
-        Button {
-            SystemActions.openURL(repo.url)
-        } label: {
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 6) {
-                    Image(systemName: repo.isPrivate ? "lock.fill" : (isKnownOrg ? "building.2.fill" : "book.closed.fill"))
-                        .font(.caption)
-                        .foregroundStyle(repo.isPrivate ? .orange : (isKnownOrg ? Color.accentColor : .secondary))
-                    HStack(spacing: 0) {
-                        Text("\(repo.ownerLogin)/")
-                            .font(.callout.weight(.medium))
-                            .foregroundStyle(.secondary)
-                        Text(repo.repoShortName)
-                            .font(.callout.weight(.semibold))
-                            .foregroundStyle(.primary)
-                    }
-                    .lineLimit(1)
-
-                    if isOrgRepo {
-                        Text(isKnownOrg ? "组织" : "协作")
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundStyle(isKnownOrg ? Color.accentColor : .secondary)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(
-                                (isKnownOrg ? Color.accentColor.opacity(0.12) : Color.secondary.opacity(0.14)),
-                                in: Capsule()
-                            )
-                    }
-                    if let branch = localInfo?.currentBranch {
-                        Label(branch, systemImage: "arrow.triangle.branch")
-                            .font(.system(size: 9.5, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(.quaternary.opacity(0.65), in: Capsule())
-                    }
-                    if let dirty = localInfo?.dirtyFileCount, dirty > 0 {
-                        Text("\(dirty) 未提交")
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundStyle(.orange)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(Color.orange.opacity(0.14), in: Capsule())
-                    }
-                    Spacer()
-                    if let pushed = repo.pushedAt {
-                        Text(DateFormatting.relativeChinese(pushed))
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.tertiary)
-                    }
-                }
-
-                if let desc = repo.description, !desc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Text(desc)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 5) {
+            Button {
+                SystemActions.openURL(repo.url)
+            } label: {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 6) {
+                        Image(systemName: repo.isPrivate ? "lock.fill" : (isKnownOrg ? "building.2.fill" : "book.closed.fill"))
+                            .font(.caption)
+                            .foregroundStyle(repo.isPrivate ? .orange : (isKnownOrg ? Color.accentColor : .secondary))
+                        HStack(spacing: 0) {
+                            Text("\(repo.ownerLogin)/")
+                                .font(.callout.weight(.medium))
+                                .foregroundStyle(.secondary)
+                            Text(repo.repoShortName)
+                                .font(.callout.weight(.semibold))
+                                .foregroundStyle(.primary)
+                        }
                         .lineLimit(1)
-                }
 
-                HStack(spacing: 12) {
-                    if let lang = repo.primaryLanguage {
-                        HStack(spacing: 4) {
-                            Circle()
-                                .fill(repo.primaryLanguageColorHex.flatMap { Color(hexString: $0) } ?? Color.accentColor)
-                                .frame(width: 7, height: 7)
-                            Text(lang)
+                        if isOrgRepo {
+                            Text(isKnownOrg ? "组织" : "协作")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(isKnownOrg ? Color.accentColor : .secondary)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(
+                                    (isKnownOrg ? Color.accentColor.opacity(0.12) : Color.secondary.opacity(0.14)),
+                                    in: Capsule()
+                                )
+                        }
+                        if let branch = localInfo?.currentBranch {
+                            Label(branch, systemImage: "arrow.triangle.branch")
+                                .font(.system(size: 9.5, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(.quaternary.opacity(0.65), in: Capsule())
+                        }
+                        if let dirty = localInfo?.dirtyFileCount, dirty > 0 {
+                            Text("\(dirty) 未提交")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(.orange)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Color.orange.opacity(0.14), in: Capsule())
+                        }
+                        Spacer()
+                        if let pushed = repo.pushedAt {
+                            Text(DateFormatting.relativeChinese(pushed))
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.tertiary)
                         }
                     }
-                    if repo.stargazerCount > 0 {
-                        Label("\(repo.stargazerCount)", systemImage: "star")
-                    }
-                    if repo.forkCount > 0 {
-                        Label("\(repo.forkCount)", systemImage: "tuningfork")
-                    }
-                    if repo.openPRCount > 0 {
-                        Label("\(repo.openPRCount) PR", systemImage: "arrow.triangle.pull")
-                    }
-                    if repo.openIssueCount > 0 {
-                        Label("\(repo.openIssueCount) Issue", systemImage: "exclamationmark.circle")
-                    }
-                    Spacer()
-                    if isHovered {
-                        HStack(spacing: 8) {
-                            quickRepoLink("PR", url: "\(repo.url)/pulls")
-                            quickRepoLink("Issues", url: "\(repo.url)/issues")
-                            quickRepoLink("Actions", url: "\(repo.url)/actions")
-                        }
+
+                    if let desc = repo.description, !desc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Text(desc)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
                 }
-                .font(.caption2.monospacedDigit())
-                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 10)
-            .background(isHovered ? Color.primary.opacity(0.05) : .clear)
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+
+            HStack(spacing: 12) {
+                Button {
+                    SystemActions.openURL(repo.url)
+                } label: {
+                    HStack(spacing: 12) {
+                        if let lang = repo.primaryLanguage {
+                            HStack(spacing: 4) {
+                                Circle()
+                                    .fill(repo.primaryLanguageColorHex.flatMap { Color(hexString: $0) } ?? Color.accentColor)
+                                    .frame(width: 7, height: 7)
+                                Text(lang)
+                            }
+                        }
+                        if repo.stargazerCount > 0 {
+                            Label("\(repo.stargazerCount)", systemImage: "star")
+                        }
+                        if repo.forkCount > 0 {
+                            Label("\(repo.forkCount)", systemImage: "tuningfork")
+                        }
+                        if repo.openPRCount > 0 {
+                            Label("\(repo.openPRCount) PR", systemImage: "arrow.triangle.pull")
+                        }
+                        if repo.openIssueCount > 0 {
+                            Label("\(repo.openIssueCount) Issue", systemImage: "exclamationmark.circle")
+                        }
+                        Spacer()
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if isHovered {
+                    HStack(spacing: 8) {
+                        quickRepoLink("PR", url: "\(repo.url)/pulls")
+                        quickRepoLink("Issues", url: "\(repo.url)/issues")
+                        quickRepoLink("Actions", url: "\(repo.url)/actions")
+                    }
+                }
+            }
+            .font(.caption2.monospacedDigit())
+            .foregroundStyle(.secondary)
         }
-        .buttonStyle(.plain)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 10)
+        .background(isHovered ? Color.primary.opacity(0.05) : .clear)
+        .contentShape(Rectangle())
         .onHover { isHovered = $0 }
         .contextMenu {
             Button("打开仓库主页") { SystemActions.openURL(repo.url) }
@@ -1613,58 +1629,67 @@ private struct LocalGitRepoRowView: View {
     let onJumpSessions: () -> Void
     @State private var isHovered = false
 
+    private func openRepoOrFinder() {
+        if let ghURL = project.remoteGitHubURL {
+            SystemActions.openURL(ghURL)
+        } else {
+            SystemActions.revealInFinder(project.repoRoot)
+        }
+    }
+
     var body: some View {
         let stats30 = project.totals(in: .last30Days)
 
-        Button {
-            if let ghURL = project.remoteGitHubURL {
-                SystemActions.openURL(ghURL)
-            } else {
-                SystemActions.revealInFinder(project.repoRoot)
-            }
-        } label: {
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 6) {
-                    Image(systemName: "folder.fill")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Text(project.remoteRepoSlug ?? project.projectName)
-                        .font(.callout.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    if let branch = project.currentBranch {
-                        Label(branch, systemImage: "arrow.triangle.branch")
-                            .font(.system(size: 9.5, design: .monospaced))
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                Button(action: openRepoOrFinder) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "folder.fill")
+                            .font(.caption)
                             .foregroundStyle(.secondary)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(.quaternary.opacity(0.65), in: Capsule())
-                    }
-                    if project.dirtyFileCount > 0 {
-                        Text("\(project.dirtyFileCount) 未提交")
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundStyle(.orange)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(Color.orange.opacity(0.14), in: Capsule())
-                    }
-                    Spacer()
-                    if isHovered {
-                        Button {
-                            onJumpSessions()
-                        } label: {
-                            Label("会话", systemImage: "text.bubble")
-                                .font(.system(size: 10, weight: .medium))
+                        Text(project.remoteRepoSlug ?? project.projectName)
+                            .font(.callout.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        if let branch = project.currentBranch {
+                            Label(branch, systemImage: "arrow.triangle.branch")
+                                .font(.system(size: 9.5, design: .monospaced))
                                 .foregroundStyle(.secondary)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Color.primary.opacity(0.06), in: Capsule())
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(.quaternary.opacity(0.65), in: Capsule())
                         }
-                        .buttonStyle(.plain)
-                        .help("查看 \(project.projectName) 对应的 AI 会话")
+                        if project.dirtyFileCount > 0 {
+                            Text("\(project.dirtyFileCount) 未提交")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(.orange)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Color.orange.opacity(0.14), in: Capsule())
+                        }
+                        Spacer()
                     }
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
 
+                if isHovered {
+                    Button {
+                        onJumpSessions()
+                    } label: {
+                        Label("会话", systemImage: "text.bubble")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.primary.opacity(0.06), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help("查看 \(project.projectName) 对应的 AI 会话")
+                }
+            }
+
+            Button(action: openRepoOrFinder) {
                 HStack(spacing: 10) {
                     Text("近 30 天 \(stats30.commits) 次提交")
                     if stats30.changedLines > 0 {
@@ -1682,13 +1707,14 @@ private struct LocalGitRepoRowView: View {
                 }
                 .font(.caption2.monospacedDigit())
                 .foregroundStyle(.secondary)
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 10)
-            .background(isHovered ? Color.primary.opacity(0.05) : .clear)
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
         }
-        .buttonStyle(.plain)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 10)
+        .background(isHovered ? Color.primary.opacity(0.05) : .clear)
+        .contentShape(Rectangle())
         .onHover { isHovered = $0 }
         .contextMenu {
             Button("查看该项目 AI 会话", action: onJumpSessions)

@@ -54,7 +54,28 @@ struct RequestsView: View {
             .joined(separator: ",")
         let firstCtx = ledger.records.first?.contextWindowLimit ?? 0
         let lastCtx = ledger.records.last?.contextWindowLimit ?? 0
-        return "\(ledger.records.count)|\(ledger.totalUsage.totalTokens)|\(Int((ledger.totalCostUSD * 1000).rounded()))|\(ledger.records.first?.id ?? "")|\(firstCtx)|\(lastCtx)|\(customCtxSig)"
+        return "\(appState.requestsLedgerVersion)|\(ledger.records.count)|\(ledger.totalUsage.totalTokens)|\(Int((ledger.totalCostUSD * 1000).rounded()))|\(ledger.records.first?.id ?? "")|\(firstCtx)|\(lastCtx)|\(customCtxSig)"
+    }
+
+    private static func compareComparable<T: Comparable>(_ lhs: T, _ rhs: T, ascending: Bool) -> ComparisonResult {
+        if lhs == rhs { return .orderedSame }
+        return (ascending ? lhs < rhs : lhs > rhs) ? .orderedAscending : .orderedDescending
+    }
+
+    private static func compareOptionalDouble(_ lhs: Double?, _ rhs: Double?, ascending: Bool) -> ComparisonResult {
+        let lVal = lhs.flatMap { $0.isFinite ? $0 : nil }
+        let rVal = rhs.flatMap { $0.isFinite ? $0 : nil }
+        switch (lVal, rVal) {
+        case let (l?, r?):
+            if l == r { return .orderedSame }
+            return (ascending ? l < r : l > r) ? .orderedAscending : .orderedDescending
+        case (_?, nil):
+            return .orderedAscending // non-nil always before nil
+        case (nil, _?):
+            return .orderedDescending // nil always last
+        case (nil, nil):
+            return .orderedSame
+        }
     }
 
     private func recomputeFilteredState() {
@@ -82,29 +103,34 @@ struct RequestsView: View {
         if sortColumn == .time && !sortAscending {
             sorted = base
         } else {
+            let asc = sortAscending
+            let col = sortColumn
             sorted = base.sorted { lhs, rhs in
-                let asc: Bool
-                switch sortColumn {
+                let cmp: ComparisonResult
+                switch col {
                 case .time:
-                    asc = lhs.timestamp < rhs.timestamp
+                    cmp = Self.compareComparable(lhs.timestamp, rhs.timestamp, ascending: asc)
                 case .input:
-                    asc = lhs.usage.totalInputTokens < rhs.usage.totalInputTokens
+                    cmp = Self.compareComparable(lhs.usage.totalInputTokens, rhs.usage.totalInputTokens, ascending: asc)
                 case .contextFill:
-                    asc = (lhs.contextFillRatio ?? -1) < (rhs.contextFillRatio ?? -1)
+                    cmp = Self.compareOptionalDouble(lhs.contextFillRatio, rhs.contextFillRatio, ascending: asc)
                 case .output:
-                    asc = lhs.usage.outputTokens < rhs.usage.outputTokens
+                    cmp = Self.compareComparable(lhs.usage.outputTokens, rhs.usage.outputTokens, ascending: asc)
                 case .cacheHit:
-                    asc = lhs.usage.cacheHitRate < rhs.usage.cacheHitRate
+                    cmp = Self.compareOptionalDouble(lhs.usage.cacheHitRate, rhs.usage.cacheHitRate, ascending: asc)
                 case .cost:
-                    asc = lhs.costUSD < rhs.costUSD
+                    cmp = Self.compareOptionalDouble(lhs.costUSD, rhs.costUSD, ascending: asc)
                 case .ttft:
-                    asc = (lhs.ttftSeconds ?? -1) < (rhs.ttftSeconds ?? -1)
+                    cmp = Self.compareOptionalDouble(lhs.ttftSeconds, rhs.ttftSeconds, ascending: asc)
                 case .duration:
-                    asc = (lhs.durationSeconds ?? -1) < (rhs.durationSeconds ?? -1)
+                    cmp = Self.compareOptionalDouble(lhs.durationSeconds, rhs.durationSeconds, ascending: asc)
                 case .speed:
-                    asc = (lhs.outputTokensPerSecond ?? -1) < (rhs.outputTokensPerSecond ?? -1)
+                    cmp = Self.compareOptionalDouble(lhs.outputTokensPerSecond, rhs.outputTokensPerSecond, ascending: asc)
                 }
-                return sortAscending ? asc : !asc
+                if cmp != .orderedSame {
+                    return cmp == .orderedAscending
+                }
+                return lhs.id < rhs.id
             }
         }
 
@@ -246,7 +272,10 @@ struct RequestsView: View {
             applyPendingDrilldownIfNeeded()
             recomputeFilteredState()
         }
-        .onChange(of: ledgerSignature) { _, _ in recomputeFilteredState() }
+        .onChange(of: ledgerSignature) { _, _ in
+            applyPendingDrilldownIfNeeded()
+            recomputeFilteredState()
+        }
         .onChange(of: selectedAgent) { _, _ in
             visibleLimit = 200
             recomputeFilteredState()
@@ -285,28 +314,39 @@ struct RequestsView: View {
         let pendingAgent = appState.pendingRequestsAgentFilter
         let pendingModel = appState.pendingRequestsModelFilter
         guard pendingAgent != nil || pendingModel != nil else { return }
-        appState.pendingRequestsAgentFilter = nil
-        appState.pendingRequestsModelFilter = nil
 
-        selectedAgent = pendingAgent
-        expandedRecordId = nil
-        visibleLimit = 200
+        if let pendingAgent {
+            appState.pendingRequestsAgentFilter = nil
+            selectedAgent = pendingAgent
+            expandedRecordId = nil
+            visibleLimit = 200
+        }
 
         if let targetModel = pendingModel, !targetModel.isEmpty {
+            expandedRecordId = nil
+            visibleLimit = 200
             if let exact = ledger.availableModels.first(where: { $0.caseInsensitiveCompare(targetModel) == .orderedSame }) {
                 selectedModel = exact
                 searchQuery = ""
+                appState.pendingRequestsModelFilter = nil
             } else if let matchedRecord = ledger.records.first(where: {
                 $0.rawModel.caseInsensitiveCompare(targetModel) == .orderedSame
                     || $0.displayModel.caseInsensitiveCompare(targetModel) == .orderedSame
             }) {
                 selectedModel = matchedRecord.displayModel
                 searchQuery = ""
+                appState.pendingRequestsModelFilter = nil
+            } else if appState.isRequestsLedgerReadyForCurrentRange {
+                selectedModel = nil
+                searchQuery = targetModel
+                appState.pendingRequestsModelFilter = nil
             } else {
+                // Keep pendingModel until the async ledger for the active range finishes loading
                 selectedModel = nil
                 searchQuery = targetModel
             }
         } else {
+            appState.pendingRequestsModelFilter = nil
             selectedModel = nil
             searchQuery = ""
         }

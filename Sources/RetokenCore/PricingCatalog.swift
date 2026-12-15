@@ -322,31 +322,81 @@ public struct PricingCatalog: Codable, Hashable, Sendable {
         return current
     }
 
+    /// Normalizes digit.digit version markers to digit-digit (e.g. `claude-opus-4.6` -> `claude-opus-4-6`).
+    private static func hyphenateVersionDots(_ lowerModel: String) -> String {
+        let chars = Array(lowerModel)
+        guard chars.count >= 3 else { return lowerModel }
+        var out: [Character] = []
+        out.reserveCapacity(chars.count)
+        for i in 0..<chars.count {
+            if chars[i] == ".",
+               i > 0, i + 1 < chars.count,
+               chars[i - 1].isASCII && chars[i - 1].isNumber,
+               chars[i + 1].isASCII && chars[i + 1].isNumber {
+                out.append("-")
+            } else {
+                out.append(chars[i])
+            }
+        }
+        return String(out)
+    }
+
+    private static func isPatternDelimiter(_ ch: Character) -> Bool {
+        ch == "-" || ch == "_" || ch == "/" || ch == ":" || ch == "." || ch.isWhitespace
+    }
+
+    /// Matches `pattern` against `lowerModel`, normalizing dot versions for hyphenated patterns
+    /// and enforcing token boundaries for very short patterns (e.g. `o3`, `o1`, `o4`) so `gemini-pro3` won't collide.
+    private static func matchesPattern(_ lowerModel: String, hyphenatedModel: String, pattern: String) -> Bool {
+        guard !pattern.isEmpty else { return false }
+        let candidates = pattern.contains(".") ? [lowerModel] : [lowerModel, hyphenatedModel]
+        if pattern.count <= 3 {
+            for candidate in candidates {
+                var searchStart = candidate.startIndex
+                while let range = candidate.range(of: pattern, range: searchStart..<candidate.endIndex) {
+                    let leftOK = range.lowerBound == candidate.startIndex
+                        || isPatternDelimiter(candidate[candidate.index(before: range.lowerBound)])
+                    let rightOK = range.upperBound == candidate.endIndex
+                        || isPatternDelimiter(candidate[range.upperBound])
+                    if leftOK && rightOK { return true }
+                    searchStart = range.upperBound
+                }
+            }
+            return false
+        }
+        return candidates.contains { $0.contains(pattern) }
+    }
+
     public func rate(for model: String) -> ModelRate {
         let lower = model.lowercased()
+        let hyphenated = Self.hyphenateVersionDots(lower)
         // 1. Exact custom override match
-        if let exact = customRates[lower] ?? customRates[model] {
+        if let exact = customRates[lower] ?? customRates[model] ?? (hyphenated != lower ? customRates[hyphenated] : nil) {
             return exact
         }
         // 2. Prefix/contains custom override match (pre-sorted longest key wins, zero per-call sorting)
         for rule in sortedCustomRules {
-            if lower.contains(rule.lowerPattern) {
+            if Self.matchesPattern(lower, hyphenatedModel: hyphenated, pattern: rule.lowerPattern) {
                 return rule.rate
             }
         }
-        // 3. Exact synced `models.dev` match (raw ID first, then effort/tier-stripped base ID)
-        if let exactSynced = syncedRates[lower] {
+        // 3. Exact synced `models.dev` match (raw ID first, then hyphenated & effort/tier-stripped base ID)
+        if let exactSynced = syncedRates[lower] ?? (hyphenated != lower ? syncedRates[hyphenated] : nil) {
             return exactSynced
         }
         let baseLower = Self.normalizedBaseModelPattern(lower)
-        if baseLower != lower, let exactBaseSynced = syncedRates[baseLower] {
+        let baseHyphenated = Self.hyphenateVersionDots(baseLower)
+        if let exactBaseSynced = (baseLower != lower ? syncedRates[baseLower] : nil)
+            ?? (baseHyphenated != lower && baseHyphenated != baseLower ? syncedRates[baseHyphenated] : nil) {
             return exactBaseSynced
         }
         // 4. Concrete substring match across synced `models.dev` and built-in catalog:
         //    longest matching pattern wins; on equal length, live synced `models.dev` beats built-in.
-        let bestSynced = sortedSyncedRules.first { lower.contains($0.lowerPattern) }
+        let bestSynced = sortedSyncedRules.first {
+            Self.matchesPattern(lower, hyphenatedModel: hyphenated, pattern: $0.lowerPattern)
+        }
         var bestBuiltIn: ModelRate? = nil
-        for rate in Self.builtInRates where lower.contains(rate.pattern) {
+        for rate in Self.builtInRates where Self.matchesPattern(lower, hyphenatedModel: hyphenated, pattern: rate.pattern) {
             if bestBuiltIn == nil || rate.pattern.count > bestBuiltIn!.pattern.count {
                 bestBuiltIn = rate
             }
@@ -362,7 +412,7 @@ public struct PricingCatalog: Codable, Hashable, Sendable {
         }
         // 5. Broad family fallbacks
         for rate in Self.genericFamilyFallbacks {
-            if lower.contains(rate.pattern) {
+            if Self.matchesPattern(lower, hyphenatedModel: hyphenated, pattern: rate.pattern) {
                 return rate
             }
         }
@@ -372,12 +422,13 @@ public struct PricingCatalog: Codable, Hashable, Sendable {
     /// Returns the user's explicit custom `contextWindowTokens` override for `model`, if any.
     public func customContextWindowOverride(for model: String) -> Int? {
         let lower = model.lowercased()
-        if let exact = customRates[lower] ?? customRates[model] {
+        let hyphenated = Self.hyphenateVersionDots(lower)
+        if let exact = customRates[lower] ?? customRates[model] ?? (hyphenated != lower ? customRates[hyphenated] : nil) {
             if let ctx = exact.contextWindowTokens, ctx > 0 { return ctx }
             return nil
         }
         for rule in sortedCustomRules {
-            if lower.contains(rule.lowerPattern) {
+            if Self.matchesPattern(lower, hyphenatedModel: hyphenated, pattern: rule.lowerPattern) {
                 if let ctx = rule.rate.contextWindowTokens, ctx > 0 { return ctx }
                 return nil
             }
@@ -392,20 +443,41 @@ public struct PricingCatalog: Codable, Hashable, Sendable {
             return ctx
         }
         let lower = model.lowercased()
-        if let syncedCtx = syncedRates[lower]?.contextWindowTokens, syncedCtx > 0 {
+        let hyphenated = Self.hyphenateVersionDots(lower)
+        if let syncedCtx = (syncedRates[lower]?.contextWindowTokens ?? (hyphenated != lower ? syncedRates[hyphenated]?.contextWindowTokens : nil)), syncedCtx > 0 {
             return syncedCtx
         }
         let baseLower = Self.normalizedBaseModelPattern(lower)
-        if baseLower != lower, let baseCtx = syncedRates[baseLower]?.contextWindowTokens, baseCtx > 0 {
+        let baseHyphenated = Self.hyphenateVersionDots(baseLower)
+        if let baseCtx = (baseLower != lower ? syncedRates[baseLower]?.contextWindowTokens : nil)
+            ?? (baseHyphenated != lower && baseHyphenated != baseLower ? syncedRates[baseHyphenated]?.contextWindowTokens : nil),
+           baseCtx > 0 {
             return baseCtx
         }
-        for item in Self.builtInRates where lower.contains(item.pattern) {
-            if let ctx = item.contextWindowTokens, ctx > 0 { return ctx }
+        // Mirror `rate(for:)` longest-match precedence: synced `models.dev` wins on `>=` length
+        let bestSynced = sortedSyncedRules.first {
+            ($0.rate.contextWindowTokens ?? 0) > 0
+                && Self.matchesPattern(lower, hyphenatedModel: hyphenated, pattern: $0.lowerPattern)
         }
-        for rule in sortedSyncedRules where lower.contains(rule.lowerPattern) {
-            if let ctx = rule.rate.contextWindowTokens, ctx > 0 { return ctx }
+        var bestBuiltIn: ModelRate? = nil
+        for item in Self.builtInRates where (item.contextWindowTokens ?? 0) > 0
+            && Self.matchesPattern(lower, hyphenatedModel: hyphenated, pattern: item.pattern) {
+            if bestBuiltIn == nil || item.pattern.count > bestBuiltIn!.pattern.count {
+                bestBuiltIn = item
+            }
         }
-        for item in Self.genericFamilyFallbacks where lower.contains(item.pattern) {
+        if let synced = bestSynced, let builtIn = bestBuiltIn {
+            return synced.lowerPattern.count >= builtIn.pattern.count
+                ? synced.rate.contextWindowTokens
+                : builtIn.contextWindowTokens
+        }
+        if let syncedCtx = bestSynced?.rate.contextWindowTokens {
+            return syncedCtx
+        }
+        if let builtInCtx = bestBuiltIn?.contextWindowTokens {
+            return builtInCtx
+        }
+        for item in Self.genericFamilyFallbacks where Self.matchesPattern(lower, hyphenatedModel: hyphenated, pattern: item.pattern) {
             if let ctx = item.contextWindowTokens, ctx > 0 { return ctx }
         }
         return nil
@@ -501,25 +573,34 @@ public struct PricingCatalog: Codable, Hashable, Sendable {
             .lowercased()
         guard !cleaned.isEmpty else { return nil }
 
+        let maxContextTokens = 100_000_000.0
         if cleaned.hasSuffix("m") {
-            guard let val = Double(cleaned.dropLast()), val > 0 else { return nil }
+            guard let val = Double(cleaned.dropLast()), val.isFinite, val > 0 else { return nil }
             if abs(val - 1.0) < 0.0001 { return 1_048_576 }
             if abs(val - 2.0) < 0.0001 { return 2_097_152 }
-            return Int((val * 1_000_000.0).rounded())
+            let scaled = (val * 1_000_000.0).rounded()
+            guard scaled.isFinite, scaled >= 1, scaled <= maxContextTokens else { return nil }
+            return Int(scaled)
         }
         if cleaned.hasSuffix("k") {
-            guard let val = Double(cleaned.dropLast()), val > 0 else { return nil }
-            switch Int(val.rounded()) {
-            case 512 where abs(val - 512.0) < 0.0001: return 524_288
-            case 256 where abs(val - 256.0) < 0.0001: return 262_144
-            case 128 where abs(val - 128.0) < 0.0001: return 131_072
-            case 64 where abs(val - 64.0) < 0.0001: return 65_536
-            case 32 where abs(val - 32.0) < 0.0001: return 32_768
-            default:
-                return Int((val * 1_000.0).rounded())
+            guard let val = Double(cleaned.dropLast()), val.isFinite, val > 0 else { return nil }
+            let scaled = (val * 1_000.0).rounded()
+            guard scaled.isFinite, scaled >= 1, scaled <= maxContextTokens else { return nil }
+            let roundedK = val.rounded()
+            if roundedK >= 1, roundedK <= maxContextTokens {
+                switch Int(roundedK) {
+                case 512 where abs(val - 512.0) < 0.0001: return 524_288
+                case 256 where abs(val - 256.0) < 0.0001: return 262_144
+                case 128 where abs(val - 128.0) < 0.0001: return 131_072
+                case 64 where abs(val - 64.0) < 0.0001: return 65_536
+                case 32 where abs(val - 32.0) < 0.0001: return 32_768
+                default:
+                    break
+                }
             }
+            return Int(scaled)
         }
-        guard let intVal = Int(cleaned), intVal > 0 else { return nil }
+        guard let intVal = Int(cleaned), intVal > 0, Double(intVal) <= maxContextTokens else { return nil }
         return intVal
     }
 
@@ -991,10 +1072,18 @@ public actor ModelsDevPricingClient {
 
     private static func intVal(_ raw: Any?) -> Int? {
         if let i = raw as? Int { return i > 0 ? i : nil }
-        if let d = raw as? Double { return d > 0 ? Int(d.rounded()) : nil }
+        if let d = raw as? Double {
+            guard d.isFinite, d > 0 else { return nil }
+            let rounded = d.rounded()
+            guard rounded >= 1, rounded < Double(Int.max) else { return nil }
+            return Int(rounded)
+        }
         if let n = raw as? NSNumber {
-            let v = n.intValue
-            return v > 0 ? v : nil
+            let d = n.doubleValue
+            guard d.isFinite, d > 0 else { return nil }
+            let rounded = d.rounded()
+            guard rounded >= 1, rounded < Double(Int.max) else { return nil }
+            return Int(rounded)
         }
         if let s = raw as? String, let v = Int(s.trimmingCharacters(in: .whitespacesAndNewlines)) {
             return v > 0 ? v : nil

@@ -163,6 +163,9 @@ public actor SessionSearchIndex {
         set { handleBox.raw = newValue }
     }
     private var isInitialized = false
+    private var indexGeneration: UInt64 = 0
+    private var annotationMutationSeq: UInt64 = 0
+    private var annotationMutationEpochs: [String: UInt64] = [:]
 
     public init(
         databaseURL: URL? = nil,
@@ -190,6 +193,9 @@ public actor SessionSearchIndex {
         annotations: [String: SessionAnnotation] = [:],
         onProgress: (@Sendable (SearchIndexStatus) -> Void)? = nil
     ) async -> SearchIndexStatus {
+        indexGeneration &+= 1
+        let myGeneration = indexGeneration
+        let startAnnEpoch = annotationMutationSeq
         guard ensureOpen() else { return .empty }
 
         let existingMeta = loadIndexedSessionFingerprints()
@@ -205,8 +211,9 @@ public actor SessionSearchIndex {
             execute("COMMIT;")
         }
 
-        // 2. Partition into unchanged vs dirty/new sessions
+        // 2. Partition into unchanged vs dirty/new sessions, and detect annotation drift on unchanged sessions
         var toIndex: [SessionSummary] = []
+        var annotationsToSync: [(sessionId: String, annotation: SessionAnnotation?, fp: String)] = []
         var alreadyIndexedCount = 0
         for session in sessions {
             guard !session.filePath.hasPrefix("demo://") else { continue }
@@ -215,14 +222,31 @@ public actor SessionSearchIndex {
                abs(fp.fileMtime - session.fileModifiedAt.timeIntervalSince1970) < 0.5,
                fp.auxFingerprint == (session.auxiliaryFingerprint ?? "") {
                 alreadyIndexedCount += 1
+                let ann = annotations[session.id]
+                let desiredAnnFp = Self.annotationFingerprint(ann)
+                if fp.annotationFp != desiredAnnFp,
+                   (annotationMutationEpochs[session.id] ?? 0) <= startAnnEpoch {
+                    annotationsToSync.append((session.id, ann, desiredAnnFp))
+                }
             } else {
                 toIndex.append(session)
             }
         }
 
+        if !annotationsToSync.isEmpty {
+            execute("BEGIN IMMEDIATE;")
+            for item in annotationsToSync {
+                deleteAnnotationRows(sessionId: item.sessionId)
+                if let ann = item.annotation, let doc = Self.makeAnnotationDocument(ann) {
+                    insertDocument(sessionId: item.sessionId, doc: doc)
+                }
+                updateSessionAnnotationFingerprint(sessionId: item.sessionId, fingerprint: item.fp)
+            }
+            execute("COMMIT;")
+        }
+
         let totalTarget = alreadyIndexedCount + toIndex.count
         if toIndex.isEmpty {
-            // Still ensure annotations are reflected if needed
             let docCount = countIndexedDocuments()
             return SearchIndexStatus(
                 indexedSessionCount: alreadyIndexedCount,
@@ -249,32 +273,46 @@ public actor SessionSearchIndex {
         var cursor = 0
 
         while cursor < toIndex.count {
-            if Task.isCancelled { break }
+            if Task.isCancelled || indexGeneration != myGeneration || db == nil { break }
             let end = min(cursor + batchSize, toIndex.count)
             let batch = Array(toIndex[cursor..<end])
             cursor = end
 
             // Parse transcripts for this batch off the SQLite transaction lock
-            var preparedBatch: [(session: SessionSummary, docs: [PreparedDoc])] = []
+            var preparedBatch: [(session: SessionSummary, docs: [PreparedDoc], annFp: String)] = []
             preparedBatch.reserveCapacity(batch.count)
             for session in batch {
                 let parser = parsers[session.source]
                 let transcript = try? parser?.parseTranscript(filePath: session.filePath, sessionId: session.sessionId)
+                let ann = annotations[session.id]
                 let docs = Self.extractDocuments(
                     session: session,
                     transcript: transcript,
-                    annotation: annotations[session.id]
+                    annotation: ann
                 )
-                preparedBatch.append((session, docs))
+                preparedBatch.append((session, docs, Self.annotationFingerprint(ann)))
             }
+
+            // Re-verify generation/handle before touching SQLite
+            if Task.isCancelled || indexGeneration != myGeneration || db == nil { break }
 
             // Write batch in a single fast SQLite transaction
             execute("BEGIN IMMEDIATE;")
             for item in preparedBatch {
-                deleteSessionRows(sessionId: item.session.id)
-                insertSessionRecord(item.session)
-                for doc in item.docs {
-                    insertDocument(sessionId: item.session.id, doc: doc)
+                let hasNewerLiveAnnotation = (annotationMutationEpochs[item.session.id] ?? 0) > startAnnEpoch
+                if hasNewerLiveAnnotation {
+                    let preservedAnnFp = querySessionAnnotationFingerprint(sessionId: item.session.id)
+                    deleteNonAnnotationSessionRows(sessionId: item.session.id)
+                    insertSessionRecord(item.session, annotationFp: preservedAnnFp)
+                    for doc in item.docs where doc.role != .note {
+                        insertDocument(sessionId: item.session.id, doc: doc)
+                    }
+                } else {
+                    deleteSessionRows(sessionId: item.session.id)
+                    insertSessionRecord(item.session, annotationFp: item.annFp)
+                    for doc in item.docs {
+                        insertDocument(sessionId: item.session.id, doc: doc)
+                    }
                 }
             }
             execute("COMMIT;")
@@ -290,29 +328,36 @@ public actor SessionSearchIndex {
 
             // Yield briefly between batches to keep interactive queries & UI responsive
             await Task.yield()
+            if Task.isCancelled || indexGeneration != myGeneration || db == nil { break }
         }
 
+        let finished = indexGeneration == myGeneration && db != nil
         return SearchIndexStatus(
-            indexedSessionCount: completed,
-            totalSessionCount: totalTarget,
-            indexedDocumentCount: countIndexedDocuments(),
+            indexedSessionCount: finished ? completed : 0,
+            totalSessionCount: finished ? totalTarget : 0,
+            indexedDocumentCount: finished ? countIndexedDocuments() : 0,
             isIndexing: false,
-            lastIndexedAt: Date()
+            lastIndexedAt: finished ? Date() : nil
         )
     }
 
     /// Updates just the user note/tag document for a single session in O(1) without re-parsing JSONL.
     public func updateAnnotation(sessionId: String, annotation: SessionAnnotation?) {
+        annotationMutationSeq &+= 1
+        annotationMutationEpochs[sessionId] = annotationMutationSeq
         guard ensureOpen() else { return }
         execute("BEGIN IMMEDIATE;")
         deleteAnnotationRows(sessionId: sessionId)
         if let ann = annotation, let doc = Self.makeAnnotationDocument(ann) {
             insertDocument(sessionId: sessionId, doc: doc)
         }
+        updateSessionAnnotationFingerprint(sessionId: sessionId, fingerprint: Self.annotationFingerprint(annotation))
         execute("COMMIT;")
     }
 
     public func clearAll() {
+        indexGeneration &+= 1
+        annotationMutationEpochs.removeAll()
         handleBox.close()
         isInitialized = false
         try? FileManager.default.removeItem(at: dbURL)
@@ -332,38 +377,76 @@ public actor SessionSearchIndex {
     ) -> [SessionSearchHit] {
         let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, ensureOpen(), let db else { return [] }
+        if let allowedSessionIds, allowedSessionIds.isEmpty { return [] }
         guard let ftsExpr = Self.buildFTSMatchExpression(from: trimmed) else { return [] }
 
         let queryTerms = Self.extractHighlightTerms(from: trimmed)
 
-        var sql = """
-        SELECT d.doc_id, d.session_id, s.source, s.title, s.project_name, s.updated_at,
-               d.message_id, d.turn_index, d.role, d.raw_text, bm25(docs_fts) AS rank
-        FROM docs_fts
-        JOIN docs d ON d.doc_id = docs_fts.rowid
-        JOIN indexed_sessions s ON s.session_id = d.session_id
-        WHERE docs_fts MATCH ?
-        """
-
+        var whereClauses = "WHERE docs_fts MATCH ?"
         var bindStrings: [String] = [ftsExpr]
 
         if let sourceFilter {
-            sql += " AND s.source = ?"
+            whereClauses += " AND s.source = ?"
             bindStrings.append(sourceFilter.rawValue)
         }
         if let projectFilter, !projectFilter.isEmpty {
-            sql += " AND s.project_name = ?"
+            whereClauses += " AND s.project_name = ?"
             bindStrings.append(projectFilter)
         }
         if let roles = scope.allowedRoles, !roles.isEmpty {
             let placeholders = roles.map { _ in "?" }.joined(separator: ",")
-            sql += " AND d.role IN (\(placeholders))"
+            whereClauses += " AND d.role IN (\(placeholders))"
             for r in roles { bindStrings.append(r.rawValue) }
         }
+        if let allowedSessionIds {
+            if allowedSessionIds.count <= 500 {
+                let placeholders = allowedSessionIds.map { _ in "?" }.joined(separator: ",")
+                whereClauses += " AND d.session_id IN (\(placeholders))"
+                for sid in allowedSessionIds { bindStrings.append(sid) }
+            } else {
+                execute("CREATE TEMP TABLE IF NOT EXISTS _allowed_sessions (session_id TEXT PRIMARY KEY);")
+                execute("DELETE FROM _allowed_sessions;")
+                execute("BEGIN IMMEDIATE;")
+                var insStmt: OpaquePointer? = nil
+                if sqlite3_prepare_v2(db, "INSERT OR IGNORE INTO _allowed_sessions (session_id) VALUES (?);", -1, &insStmt, nil) == SQLITE_OK,
+                   let insStmt {
+                    for sid in allowedSessionIds {
+                        sqlite3_reset(insStmt)
+                        sqlite3_bind_text(insStmt, 1, sid, -1, Self.sqliteTransient)
+                        sqlite3_step(insStmt)
+                    }
+                    sqlite3_finalize(insStmt)
+                }
+                execute("COMMIT;")
+                whereClauses += " AND d.session_id IN (SELECT session_id FROM _allowed_sessions)"
+            }
+        }
 
-        // Fetch extra candidate rows so we can group by session and compute per-session match counts
-        let fetchLimit = max(limit * 4, 240)
-        sql += " ORDER BY rank ASC, s.updated_at DESC LIMIT \(fetchLimit);"
+        // Push per-session deduplication, total match counts, and filtering into SQL BEFORE LIMIT
+        // so prolific sessions or filtered-out sessions never crowd out valid matches.
+        let safeLimit = max(1, limit)
+        let sql = """
+        WITH matched AS (
+            SELECT d.doc_id, d.session_id, s.source, s.title, s.project_name, s.updated_at,
+                   d.message_id, d.turn_index, d.role, d.raw_text, bm25(docs_fts) AS rank
+            FROM docs_fts
+            JOIN docs d ON d.doc_id = docs_fts.rowid
+            JOIN indexed_sessions s ON s.session_id = d.session_id
+            \(whereClauses)
+        ),
+        ranked AS (
+            SELECT *,
+                   ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY rank ASC, doc_id ASC) AS rn,
+                   COUNT(*) OVER (PARTITION BY session_id) AS session_match_count
+            FROM matched
+        )
+        SELECT doc_id, session_id, source, title, project_name, updated_at,
+               message_id, turn_index, role, raw_text, rank, session_match_count
+        FROM ranked
+        WHERE rn = 1
+        ORDER BY rank ASC, updated_at DESC
+        LIMIT \(safeLimit);
+        """
 
         var stmt: OpaquePointer? = nil
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
@@ -375,21 +458,8 @@ public actor SessionSearchIndex {
             sqlite3_bind_text(stmt, Int32(idx + 1), val, -1, Self.sqliteTransient)
         }
 
-        struct RawRow {
-            let docId: Int64
-            let sessionId: String
-            let source: AgentSource
-            let title: String
-            let projectName: String
-            let updatedAt: Date
-            let messageId: String
-            let turnIndex: Int
-            let role: SearchHitRole
-            let rawText: String
-            let rank: Double
-        }
-
-        var rows: [RawRow] = []
+        var hits: [SessionSearchHit] = []
+        hits.reserveCapacity(safeLimit)
         while sqlite3_step(stmt) == SQLITE_ROW {
             let docId = sqlite3_column_int64(stmt, 0)
             guard let sidPtr = sqlite3_column_text(stmt, 1),
@@ -401,54 +471,27 @@ public actor SessionSearchIndex {
                   let rawPtr = sqlite3_column_text(stmt, 9) else { continue }
 
             let sid = String(cString: sidPtr)
-            if let allowedSessionIds, !allowedSessionIds.contains(sid) { continue }
             guard let source = AgentSource(rawValue: String(cString: srcPtr)) else { continue }
             let role = SearchHitRole(rawValue: String(cString: rolePtr)) ?? .assistant
+            let rawText = String(cString: rawPtr)
+            let matchCount = max(1, Int(sqlite3_column_int(stmt, 11)))
+            let snippet = Self.extractSnippet(from: rawText, terms: queryTerms, maxChars: 170)
 
-            rows.append(RawRow(
-                docId: docId,
+            hits.append(SessionSearchHit(
+                id: "\(sid)::\(docId)",
                 sessionId: sid,
                 source: source,
-                title: String(cString: titlePtr),
+                sessionTitle: String(cString: titlePtr),
                 projectName: String(cString: projPtr),
                 updatedAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 5)),
                 messageId: String(cString: msgPtr),
                 turnIndex: Int(sqlite3_column_int(stmt, 7)),
                 role: role,
-                rawText: String(cString: rawPtr),
-                rank: sqlite3_column_double(stmt, 10)
-            ))
-        }
-
-        // Count matches per session and return the best hit per session (keeping order by relevance + recency)
-        var countsBySession: [String: Int] = [:]
-        for r in rows {
-            countsBySession[r.sessionId, default: 0] += 1
-        }
-
-        var seenSessions = Set<String>()
-        var hits: [SessionSearchHit] = []
-        hits.reserveCapacity(min(limit, rows.count))
-
-        for r in rows {
-            guard seenSessions.insert(r.sessionId).inserted else { continue }
-            let snippet = Self.extractSnippet(from: r.rawText, terms: queryTerms, maxChars: 170)
-            hits.append(SessionSearchHit(
-                id: "\(r.sessionId)::\(r.docId)",
-                sessionId: r.sessionId,
-                source: r.source,
-                sessionTitle: r.title,
-                projectName: r.projectName,
-                updatedAt: r.updatedAt,
-                messageId: r.messageId,
-                turnIndex: r.turnIndex,
-                role: r.role,
                 snippet: snippet,
                 highlightTerms: queryTerms,
-                sessionMatchCount: countsBySession[r.sessionId] ?? 1,
-                score: r.rank
+                sessionMatchCount: matchCount,
+                score: sqlite3_column_double(stmt, 10)
             ))
-            if hits.count >= limit { break }
         }
         return hits
     }
@@ -557,6 +600,10 @@ public actor SessionSearchIndex {
         var clauses: [String] = []
         for term in rawTerms.prefix(10) {
             let hasCJK = term.unicodeScalars.contains(where: isCJKLikeScalar)
+            let hasAlnum = term.unicodeScalars.contains(where: { CharacterSet.alphanumerics.contains($0) })
+            // Skip pure operator/punctuation tokens (e.g. "=", "&&", "->", "/") that unicode61 discards
+            guard hasCJK || hasAlnum else { continue }
+
             if hasCJK {
                 let spaced = tokenizeForFTS(term)
                 let cleaned = sanitizeFTSText(spaced)
@@ -566,11 +613,15 @@ public actor SessionSearchIndex {
             } else {
                 let cleaned = sanitizeFTSText(term)
                 if !cleaned.isEmpty {
-                    // Use quoted prefix match when token is purely word/path chars, else quoted phrase
-                    let isSimpleToken = cleaned.unicodeScalars.allSatisfy { s in
-                        CharacterSet.alphanumerics.contains(s)
-                            || s == "_" || s == "-" || s == "." || s == "/"
-                    }
+                    // Use quoted prefix match only when token contains valid word/path chars
+                    // and ends on an actual FTS5 tokenchar (never trailing/leading "/").
+                    let isSimpleToken = !cleaned.hasPrefix("/")
+                        && !cleaned.hasSuffix("/")
+                        && !cleaned.contains("//")
+                        && cleaned.unicodeScalars.allSatisfy { s in
+                            CharacterSet.alphanumerics.contains(s)
+                                || s == "_" || s == "-" || s == "." || s == "/"
+                        }
                     if isSimpleToken {
                         clauses.append("\"\(cleaned)\"*")
                     } else {
@@ -707,36 +758,40 @@ public actor SessionSearchIndex {
                             rawText: capText(text, maxChars: 6000)
                         ))
                     }
-                } else if msg.role == .assistant {
-                    let effectiveTurn = max(1, turnIndex)
-                    var parts: [String] = []
-                    if let text = msg.text?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
-                        parts.append(text)
+                } else {
+                    if turnIndex == 0 {
+                        turnIndex = 1
                     }
-                    if !msg.toolCalls.isEmpty {
-                        let toolSummary = msg.toolCalls.map { "\($0.name) \($0.argumentsPreview)" }.joined(separator: "\n")
-                        parts.append(toolSummary)
-                    }
-                    if !parts.isEmpty {
-                        docs.append(PreparedDoc(
-                            messageId: msg.id,
-                            turnIndex: effectiveTurn,
-                            role: .assistant,
-                            timestamp: msg.timestamp,
-                            rawText: capText(parts.joined(separator: "\n"), maxChars: 6000)
-                        ))
-                    }
-                } else if msg.role == .tool, let res = msg.toolResult {
-                    let trimmed = res.output.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !trimmed.isEmpty {
-                        let prefix = res.toolName.map { "[\($0)] " } ?? ""
-                        docs.append(PreparedDoc(
-                            messageId: msg.id,
-                            turnIndex: max(1, turnIndex),
-                            role: .tool,
-                            timestamp: msg.timestamp,
-                            rawText: capText(prefix + trimmed, maxChars: 2400)
-                        ))
+                    if msg.role == .assistant {
+                        var parts: [String] = []
+                        if let text = msg.text?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+                            parts.append(text)
+                        }
+                        if !msg.toolCalls.isEmpty {
+                            let toolSummary = msg.toolCalls.map { "\($0.name) \($0.argumentsPreview)" }.joined(separator: "\n")
+                            parts.append(toolSummary)
+                        }
+                        if !parts.isEmpty {
+                            docs.append(PreparedDoc(
+                                messageId: msg.id,
+                                turnIndex: turnIndex,
+                                role: .assistant,
+                                timestamp: msg.timestamp,
+                                rawText: capText(parts.joined(separator: "\n"), maxChars: 6000)
+                            ))
+                        }
+                    } else if msg.role == .tool, let res = msg.toolResult {
+                        let trimmed = res.output.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty {
+                            let prefix = res.toolName.map { "[\($0)] " } ?? ""
+                            docs.append(PreparedDoc(
+                                messageId: msg.id,
+                                turnIndex: turnIndex,
+                                role: .tool,
+                                timestamp: msg.timestamp,
+                                rawText: capText(prefix + trimmed, maxChars: 2400)
+                            ))
+                        }
                     }
                 }
             }
@@ -771,10 +826,18 @@ public actor SessionSearchIndex {
 
     // MARK: - SQLite Plumbing
 
+    private static func annotationFingerprint(_ annotation: SessionAnnotation?) -> String {
+        guard let annotation else { return "" }
+        let note = annotation.note.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !annotation.tags.isEmpty || !note.isEmpty else { return "" }
+        return annotation.tags.joined(separator: "\u{1F}") + "\u{1E}" + note
+    }
+
     private struct SessionFingerprint {
         let fileSize: Int64
         let fileMtime: Double
         let auxFingerprint: String
+        let annotationFp: String
     }
 
     private func ensureOpen() -> Bool {
@@ -813,9 +876,13 @@ public actor SessionSearchIndex {
             file_size INTEGER NOT NULL,
             file_mtime REAL NOT NULL,
             aux_fingerprint TEXT NOT NULL,
-            updated_at REAL NOT NULL
+            updated_at REAL NOT NULL,
+            annotation_fp TEXT NOT NULL DEFAULT ''
         );
         """)
+        if !tableHasColumn("indexed_sessions", column: "annotation_fp") {
+            execute("ALTER TABLE indexed_sessions ADD COLUMN annotation_fp TEXT NOT NULL DEFAULT '';")
+        }
         execute("""
         CREATE TABLE IF NOT EXISTS docs (
             doc_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -852,11 +919,25 @@ public actor SessionSearchIndex {
         return nil
     }
 
+    private func tableHasColumn(_ table: String, column: String) -> Bool {
+        guard let db else { return false }
+        var stmt: OpaquePointer? = nil
+        guard sqlite3_prepare_v2(db, "PRAGMA table_info(\(table));", -1, &stmt, nil) == SQLITE_OK,
+              let stmt else { return false }
+        defer { sqlite3_finalize(stmt) }
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let ptr = sqlite3_column_text(stmt, 1), String(cString: ptr) == column {
+                return true
+            }
+        }
+        return false
+    }
+
     private func loadIndexedSessionFingerprints() -> [String: SessionFingerprint] {
         guard let db else { return [:] }
         var result: [String: SessionFingerprint] = [:]
         var stmt: OpaquePointer? = nil
-        let sql = "SELECT session_id, file_size, file_mtime, aux_fingerprint FROM indexed_sessions;"
+        let sql = "SELECT session_id, file_size, file_mtime, aux_fingerprint, annotation_fp FROM indexed_sessions;"
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [:] }
         defer { sqlite3_finalize(stmt) }
 
@@ -866,7 +947,8 @@ public actor SessionSearchIndex {
             let size = sqlite3_column_int64(stmt, 1)
             let mtime = sqlite3_column_double(stmt, 2)
             let aux = sqlite3_column_text(stmt, 3).map { String(cString: $0) } ?? ""
-            result[id] = SessionFingerprint(fileSize: size, fileMtime: mtime, auxFingerprint: aux)
+            let annFp = sqlite3_column_text(stmt, 4).map { String(cString: $0) } ?? ""
+            result[id] = SessionFingerprint(fileSize: size, fileMtime: mtime, auxFingerprint: aux, annotationFp: annFp)
         }
         return result
     }
@@ -916,12 +998,53 @@ public actor SessionSearchIndex {
         }
     }
 
-    private func insertSessionRecord(_ session: SessionSummary) {
+    private func deleteNonAnnotationSessionRows(sessionId: String) {
+        guard let db else { return }
+        let sqls = [
+            "DELETE FROM docs_fts WHERE rowid IN (SELECT doc_id FROM docs WHERE session_id = ? AND role != 'note');",
+            "DELETE FROM docs WHERE session_id = ? AND role != 'note';",
+            "DELETE FROM indexed_sessions WHERE session_id = ?;"
+        ]
+        for sql in sqls {
+            var stmt: OpaquePointer? = nil
+            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt {
+                sqlite3_bind_text(stmt, 1, sessionId, -1, Self.sqliteTransient)
+                sqlite3_step(stmt)
+                sqlite3_finalize(stmt)
+            }
+        }
+    }
+
+    private func querySessionAnnotationFingerprint(sessionId: String) -> String {
+        guard let db else { return "" }
+        var stmt: OpaquePointer? = nil
+        guard sqlite3_prepare_v2(db, "SELECT annotation_fp FROM indexed_sessions WHERE session_id = ?;", -1, &stmt, nil) == SQLITE_OK,
+              let stmt else { return "" }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, sessionId, -1, Self.sqliteTransient)
+        if sqlite3_step(stmt) == SQLITE_ROW, let ptr = sqlite3_column_text(stmt, 0) {
+            return String(cString: ptr)
+        }
+        return ""
+    }
+
+    private func updateSessionAnnotationFingerprint(sessionId: String, fingerprint: String) {
+        guard let db else { return }
+        var stmt: OpaquePointer? = nil
+        guard sqlite3_prepare_v2(db, "UPDATE indexed_sessions SET annotation_fp = ? WHERE session_id = ?;", -1, &stmt, nil) == SQLITE_OK,
+              let stmt else { return }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, fingerprint, -1, Self.sqliteTransient)
+        sqlite3_bind_text(stmt, 2, sessionId, -1, Self.sqliteTransient)
+        sqlite3_step(stmt)
+    }
+
+    private func insertSessionRecord(_ session: SessionSummary, annotationFp: String) {
         guard let db else { return }
         let sql = """
         INSERT OR REPLACE INTO indexed_sessions
-        (session_id, source, title, project_name, file_path, file_size, file_mtime, aux_fingerprint, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+        (session_id, source, title, project_name, file_path, file_size, file_mtime, aux_fingerprint, updated_at, annotation_fp)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         """
         var stmt: OpaquePointer? = nil
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return }
@@ -935,6 +1058,7 @@ public actor SessionSearchIndex {
         sqlite3_bind_double(stmt, 7, session.fileModifiedAt.timeIntervalSince1970)
         sqlite3_bind_text(stmt, 8, session.auxiliaryFingerprint ?? "", -1, Self.sqliteTransient)
         sqlite3_bind_double(stmt, 9, session.updatedAt.timeIntervalSince1970)
+        sqlite3_bind_text(stmt, 10, annotationFp, -1, Self.sqliteTransient)
         sqlite3_step(stmt)
     }
 

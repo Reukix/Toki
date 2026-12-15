@@ -626,7 +626,10 @@ struct MenuBarPopoverView: View {
         return Group {
             if let gh {
                 let todayCount = gh.contributionsCount(in: .today)
-                let allPRs = gh.reviewRequestedPRs + gh.openPRs
+                let allPRs: [GitHubPRItem] = {
+                    var seen = Set<String>()
+                    return (gh.reviewRequestedPRs + gh.openPRs).filter { seen.insert($0.id).inserted }
+                }()
 
                 VStack(alignment: .leading, spacing: 8) {
                     PopoverSurfaceCard(cornerRadius: 14, padding: 11, tint: ghGreen.opacity(0.07)) {
@@ -1247,14 +1250,23 @@ private struct PopoverQuotaSummaryCard: View {
         now: Date,
         wide: Bool = false
     ) -> some View {
+        let expired = win.isExpired(at: now)
         let rem = win.effectiveRemainingPercent(at: now)
         let remInt = Int(rem.rounded())
-        let pace = forecast?.paceStatus ?? .comfortable
-        let tint: Color = pace >= .elevated
-            ? NativePalette.paceColor(for: pace, scheme: colorScheme)
-            : NativePalette.quotaColor(for: win.severity(at: now), scheme: colorScheme)
+        let pace: QuotaPaceStatus = expired ? .untouched : (forecast?.paceStatus ?? .comfortable)
+        let tint: Color = {
+            if expired {
+                return NativePalette.quotaColor(for: .normal, scheme: colorScheme)
+            }
+            return pace >= .elevated
+                ? NativePalette.paceColor(for: pace, scheme: colorScheme)
+                : NativePalette.quotaColor(for: win.severity(at: now), scheme: colorScheme)
+        }()
 
         let subText: (text: String, tint: Color) = {
+            if expired {
+                return ("已重置 · 待刷新", tint)
+            }
             if (pace == .atRisk || pace == .exhausted),
                let dep = forecast?.estimatedDepletionDate {
                 let sec = max(0, dep.timeIntervalSince(now))
@@ -1283,12 +1295,12 @@ private struct PopoverQuotaSummaryCard: View {
 
         return PopoverQuotaTileButton(
             title: wide ? win.label : compactWindowTitle(win.label),
-            percentText: win.isExpired(at: now) ? "100%" : "\(remInt)%",
+            percentText: expired ? "100%" : "\(remInt)%",
             subText: subText.text,
             subTint: subText.tint,
             remainingFraction: rem / 100.0,
-            projectedFraction: forecast?.projectedRemainingAtReset.map { $0 / 100.0 },
-            expectedFraction: forecast?.expectedRemainingPercent.map { $0 / 100.0 },
+            projectedFraction: expired ? nil : forecast?.projectedRemainingAtReset.map { $0 / 100.0 },
+            expectedFraction: expired ? nil : forecast?.expectedRemainingPercent.map { $0 / 100.0 },
             tint: tint,
             wide: wide,
             colorScheme: colorScheme
@@ -1389,6 +1401,18 @@ private struct PopoverRequestRow: View {
         return f
     }()
 
+    private static let dayTimeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "MM/dd HH:mm"
+        return f
+    }()
+
+    private var timestampLabel: String {
+        Calendar.current.isDateInToday(record.timestamp)
+            ? Self.timeFormatter.string(from: record.timestamp)
+            : Self.dayTimeFormatter.string(from: record.timestamp)
+    }
+
     var body: some View {
         Button(action: action) {
             VStack(alignment: .leading, spacing: 4) {
@@ -1408,7 +1432,7 @@ private struct PopoverRequestRow: View {
                     }
                     Spacer(minLength: 4)
                     AgentLogoView(source: record.source, size: 11)
-                    Text(Self.timeFormatter.string(from: record.timestamp))
+                    Text(timestampLabel)
                         .font(.system(size: 10).monospacedDigit())
                         .foregroundStyle(.secondary)
                 }

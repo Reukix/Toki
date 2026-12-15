@@ -3741,4 +3741,824 @@ struct RetokenCoreTests {
         )))
         #expect(SessionContextTrajectory.build(from: cc400Summary, pricing: catalog).primaryContextLimit == 400_000)
     }
+
+    @Test("Quota cycle archival merges legacy unscoped history, harvests completed cycles permanently, bounds per window, and filters idle 0% ghosts")
+    func testQuotaHistoryRetentionAndCycleArchivalRecovery() throws {
+        let catalog = PricingCatalog.defaultCatalog
+        let prevReset = Date(timeIntervalSince1970: 1_797_169_237) // 2026-12-13T13:40:37Z
+        let curReset = prevReset.addingTimeInterval(7 * 86400)   // 2026-12-20T13:40:37Z
+        let now = prevReset.addingTimeInterval(42 * 3600)        // ~1.75 days into new cycle
+
+        let geminiWeekly = QuotaWindow(
+            id: "gemini-weekly",
+            label: "Gemini · 7 天",
+            usedPercent: 32.77,
+            windowMinutes: 10080,
+            resetsAt: curReset,
+            isModelPool: true
+        )
+        let gemini5hIdle = QuotaWindow(
+            id: "gemini-5h",
+            label: "Gemini · 5 小时",
+            usedPercent: 0,
+            windowMinutes: 300,
+            resetsAt: now.addingTimeInterval(5 * 3600),
+            isModelPool: true
+        )
+        let thirdParty5h = QuotaWindow(
+            id: "3p-5h",
+            label: "Claude / GPT · 5 小时",
+            usedPercent: 0,
+            windowMinutes: 300,
+            resetsAt: nil,
+            isModelPool: true
+        )
+
+        // Build sessions in both previous weekly cycle and current weekly cycle
+        let prevUsage = TokenUsage(inputTokens: 4_000_000, cacheReadTokens: 100_000_000, cacheWriteTokens: 0, outputTokens: 800_000)
+        let curUsage = TokenUsage(inputTokens: 2_000_000, cacheReadTokens: 50_000_000, cacheWriteTokens: 0, outputTokens: 400_000)
+        let evPrev = UsageEvent(
+            id: "ev-prev-g",
+            timestamp: prevReset.addingTimeInterval(-2 * 86400),
+            source: .antigravity,
+            sessionId: "s-prev",
+            model: "gemini-2.5-pro",
+            projectName: "Retoken",
+            usage: prevUsage
+        )
+        let evCur = UsageEvent(
+            id: "ev-cur-g",
+            timestamp: prevReset.addingTimeInterval(10 * 3600),
+            source: .antigravity,
+            sessionId: "s-cur",
+            model: "gemini-2.5-pro",
+            projectName: "Retoken",
+            usage: curUsage
+        )
+        let sessions = [
+            SessionSummary(
+                id: "ag-prev", sessionId: "s-prev", source: .antigravity, title: "Prev",
+                projectName: "Retoken", filePath: "/tmp/ag-prev", fileSize: 100, fileModifiedAt: prevReset.addingTimeInterval(-2 * 86400),
+                startedAt: prevReset.addingTimeInterval(-2 * 86400), updatedAt: prevReset.addingTimeInterval(-2 * 86400),
+                models: ["gemini-2.5-pro"], primaryModel: "gemini-2.5-pro", messageCount: 2, turnCount: 1, toolCallCount: 0,
+                totalUsage: prevUsage, usageEvents: [evPrev]
+            ),
+            SessionSummary(
+                id: "ag-cur", sessionId: "s-cur", source: .antigravity, title: "Cur",
+                projectName: "Retoken", filePath: "/tmp/ag-cur", fileSize: 100, fileModifiedAt: now,
+                startedAt: prevReset.addingTimeInterval(10 * 3600), updatedAt: now,
+                models: ["gemini-2.5-pro"], primaryModel: "gemini-2.5-pro", messageCount: 2, turnCount: 1, toolCallCount: 0,
+                totalUsage: curUsage, usageEvents: [evCur]
+            )
+        ]
+
+        // 1. Legacy unscoped `"antigravity"` still holds previous-cycle peak (62.15%) + early current-cycle samples,
+        //    while scoped `"antigravity::dev@example.com"` already exists and was flooded by 220 noisy `3p-5h` samples.
+        var historyStore: [String: [QuotaHistorySample]] = [
+            "antigravity": [
+                QuotaHistorySample(timestamp: prevReset.addingTimeInterval(-4 * 3600), windowId: "gemini-weekly", usedPercent: 58.67, resetsAt: prevReset),
+                QuotaHistorySample(timestamp: prevReset.addingTimeInterval(-12 * 60), windowId: "gemini-weekly", usedPercent: 62.15, resetsAt: prevReset),
+                QuotaHistorySample(timestamp: prevReset.addingTimeInterval(-4 * 60), windowId: "gemini-weekly", usedPercent: 62.11, resetsAt: prevReset),
+                QuotaHistorySample(timestamp: prevReset.addingTimeInterval(3600), windowId: "gemini-weekly", usedPercent: 4.88, resetsAt: curReset)
+            ],
+            "antigravity::dev@example.com": (0..<220).map { i in
+                QuotaHistorySample(
+                    timestamp: now.addingTimeInterval(-Double(220 - i) * 300),
+                    windowId: "3p-5h",
+                    usedPercent: 0,
+                    resetsAt: nil
+                )
+            } + [
+                QuotaHistorySample(timestamp: now.addingTimeInterval(-3600), windowId: "gemini-weekly", usedPercent: 31.12, resetsAt: curReset)
+            ]
+        ]
+
+        // Pre-existing cycle archive with a real 5h cycle AND an overlapping idle 0% ghost 5h cycle
+        let real5hReset = now.addingTimeInterval(-6 * 3600)
+        let real5hStart = real5hReset.addingTimeInterval(-5 * 3600)
+        let ghost5hReset = real5hReset.addingTimeInterval(-67 * 60)
+        let ghost5hStart = ghost5hReset.addingTimeInterval(-5 * 3600)
+        var cycleStore: [String: [QuotaCycleRecord]] = [
+            "antigravity::dev@example.com": [
+                QuotaCycleRecord(
+                    source: .antigravity, windowId: "gemini-5h", windowLabel: "Gemini · 5 小时",
+                    windowMinutes: 300, cycleStart: real5hStart, resetsAt: real5hReset,
+                    peakUsedPercent: 17.33, lastUsedPercent: 17.33, lastObservedAt: real5hReset.addingTimeInterval(-180),
+                    totalTokens: 57_000_000, costUSD: 20.0, turnCount: 300,
+                    inferredTotalCostUSD: 115.4, inferredTotalTokens: 328_909_405, isLocalOnly: false
+                ),
+                QuotaCycleRecord(
+                    source: .antigravity, windowId: "gemini-5h", windowLabel: "Gemini · 5 小时",
+                    windowMinutes: 300, cycleStart: ghost5hStart, resetsAt: ghost5hReset,
+                    peakUsedPercent: 0, lastUsedPercent: 0, lastObservedAt: ghost5hStart.addingTimeInterval(1500),
+                    totalTokens: 0, costUSD: 0, turnCount: 0,
+                    inferredTotalCostUSD: nil, inferredTotalTokens: nil, isLocalOnly: false
+                )
+            ]
+        ]
+
+        let matchedUsages = QuotaForecastEngine.computeWindowCycleUsages(
+            for: .antigravity,
+            windows: [geminiWeekly, gemini5hIdle, thirdParty5h],
+            sessions: sessions,
+            pricing: catalog,
+            now: now
+        )
+
+        let historyUpdate = AccountQuotaClient.recordHistorySamples(
+            for: .antigravity,
+            accountLabel: "dev@example.com",
+            windows: [geminiWeekly, gemini5hIdle, thirdParty5h],
+            matchedUsages: matchedUsages,
+            observedAt: now,
+            in: &historyStore
+        )
+
+        // Legacy key must be merged & consumed when only one scoped account exists
+        #expect(historyStore["antigravity"] == nil)
+        let retainedWeekly = historyUpdate.retained.filter { $0.windowId == "gemini-weekly" }
+        // 220 noisy `3p-5h` samples must NOT evict `gemini-weekly` samples!
+        #expect(retainedWeekly.contains { abs($0.usedPercent - 62.15) < 0.01 })
+        #expect(retainedWeekly.contains { abs($0.usedPercent - 4.88) < 0.01 })
+        #expect(retainedWeekly.contains { abs($0.usedPercent - 32.77) < 0.01 })
+
+        let groupedCycles = AccountQuotaClient.recordCycleArchive(
+            for: .antigravity,
+            accountLabel: "dev@example.com",
+            windows: [geminiWeekly, gemini5hIdle, thirdParty5h],
+            matchedUsages: matchedUsages,
+            providerHistory: historyUpdate.unpruned,
+            sessions: sessions,
+            pricing: catalog,
+            observedAt: now,
+            in: &cycleStore
+        )
+
+        // Previous weekly cycle MUST now be permanently persisted in `cycleStore` with official peak 62.15%
+        let weeklyRecords = try #require(groupedCycles["gemini-weekly"])
+        let archivedPrev = try #require(weeklyRecords.first { abs($0.resetsAt.timeIntervalSince(prevReset)) <= 900 })
+        #expect(archivedPrev.isLocalOnly == false)
+        #expect(abs(archivedPrev.peakUsedPercent - 62.15) < 0.01)
+        #expect(archivedPrev.totalTokens == prevUsage.totalTokens)
+        let expectedPrevCost = catalog.estimateCostUSD(model: "gemini-2.5-pro", usage: prevUsage)
+        #expect(abs(archivedPrev.costUSD - expectedPrevCost) < 0.01)
+        let inferred = try #require(archivedPrev.inferredTotalCostUSD)
+        #expect(abs(inferred - (expectedPrevCost / 0.6215)) < 0.1)
+
+        // Even if historySamples is completely empty later, buildHistoricalCycles STILL shows official `已结束` (NOT `仅本地`!)
+        let historicalWithoutSamples = QuotaForecastEngine.buildHistoricalCycles(
+            for: .antigravity,
+            window: geminiWeekly,
+            archivedCycles: weeklyRecords,
+            historySamples: [],
+            orderedSourceSessions: sessions,
+            pricing: catalog,
+            now: now
+        )
+        #expect(historicalWithoutSamples.count == 1)
+        #expect(historicalWithoutSamples[0].isLocalOnly == false)
+        #expect(abs(historicalWithoutSamples[0].peakUsedPercent - 62.15) < 0.01)
+
+        // Idle 0% `gemini-5h` window must NOT create a new ghost cycle, AND pre-existing 0% ghost must be pruned!
+        let fiveHourRecords = try #require(groupedCycles["gemini-5h"])
+        #expect(fiveHourRecords.count == 1)
+        #expect(abs(fiveHourRecords[0].peakUsedPercent - 17.33) < 0.01)
+
+        // Rolling 5h local backfill must NOT fabricate an overlapping `仅本地` cycle on top of an official 5h cycle
+        let active5hStart = real5hReset.addingTimeInterval(2 * 3600) // shifted 2h gap after previous 5h cycle
+        let active5hReset = active5hStart.addingTimeInterval(5 * 3600)
+        let active5hNow = active5hStart.addingTimeInterval(1800)
+        let active5hWin = QuotaWindow(
+            id: "gemini-5h",
+            label: "Gemini · 5 小时",
+            usedPercent: 4.0,
+            windowMinutes: 300,
+            resetsAt: active5hReset,
+            isModelPool: true
+        )
+        let evInsideReal5h = UsageEvent(
+            id: "ev-real-5h",
+            timestamp: real5hStart.addingTimeInterval(2 * 3600),
+            source: .antigravity,
+            sessionId: "s-5h",
+            model: "gemini-2.5-pro",
+            projectName: "Retoken",
+            usage: curUsage
+        )
+        let fiveHourSession = SessionSummary(
+            id: "ag-5h", sessionId: "s-5h", source: .antigravity, title: "5h",
+            projectName: "Retoken", filePath: "/tmp/ag-5h", fileSize: 100, fileModifiedAt: real5hStart.addingTimeInterval(2 * 3600),
+            startedAt: real5hStart.addingTimeInterval(2 * 3600), updatedAt: real5hStart.addingTimeInterval(2 * 3600),
+            models: ["gemini-2.5-pro"], primaryModel: "gemini-2.5-pro", messageCount: 2, turnCount: 1, toolCallCount: 0,
+            totalUsage: curUsage, usageEvents: [evInsideReal5h]
+        )
+        let fiveHourHistorical = QuotaForecastEngine.buildHistoricalCycles(
+            for: .antigravity,
+            window: active5hWin,
+            archivedCycles: fiveHourRecords,
+            historySamples: [],
+            orderedSourceSessions: [fiveHourSession],
+            pricing: catalog,
+            now: active5hNow
+        )
+        #expect(fiveHourHistorical.count == 1)
+        #expect(fiveHourHistorical[0].isLocalOnly == false)
+        #expect(abs(fiveHourHistorical[0].peakUsedPercent - 17.33) < 0.01)
+
+        // 2. Multi-account safety: if two scoped accounts exist, legacy unscoped key must NOT be merged into either
+        var multiStore: [String: [QuotaHistorySample]] = [
+            "antigravity": [
+                QuotaHistorySample(timestamp: prevReset.addingTimeInterval(-3600), windowId: "gemini-weekly", usedPercent: 55, resetsAt: prevReset)
+            ],
+            "antigravity::a@example.com": [],
+            "antigravity::b@example.com": []
+        ]
+        let multiResult = AccountQuotaClient.recordHistorySamples(
+            for: .antigravity,
+            accountLabel: "b@example.com",
+            windows: [geminiWeekly],
+            matchedUsages: matchedUsages,
+            observedAt: now,
+            in: &multiStore
+        )
+        #expect(multiStore["antigravity"] != nil)
+        #expect(!multiResult.retained.contains { abs($0.usedPercent - 55) < 0.01 })
+
+        // 3. Single-window compaction (400 samples across 2 cycles) caps at 240 while keeping cycle start, peak, and recent tail
+        var denseSamples: [QuotaHistorySample] = []
+        for i in 0..<200 {
+            let pct = Double(i) * 0.3 // 0 -> 59.7
+            denseSamples.append(
+                QuotaHistorySample(
+                    timestamp: prevReset.addingTimeInterval(-Double(200 - i) * 1800),
+                    windowId: "gemini-weekly",
+                    usedPercent: pct,
+                    resetsAt: prevReset,
+                    observedTokens: i == 10 ? 100_000 : nil,
+                    observedCostUSD: i == 10 ? 1.5 : nil
+                )
+            )
+        }
+        for i in 0..<200 {
+            let pct = Double(i) * 0.15 // 0 -> 29.85
+            denseSamples.append(
+                QuotaHistorySample(
+                    timestamp: prevReset.addingTimeInterval(Double(i + 1) * 720),
+                    windowId: "gemini-weekly",
+                    usedPercent: pct,
+                    resetsAt: curReset,
+                    observedTokens: i == 0 ? 50_000 : nil,
+                    observedCostUSD: i == 0 ? 0.5 : nil
+                )
+            )
+        }
+        var denseStore: [String: [QuotaHistorySample]] = ["antigravity::dev@example.com": denseSamples]
+        let denseUpdate = AccountQuotaClient.recordHistorySamples(
+            for: .antigravity,
+            accountLabel: "dev@example.com",
+            windows: [geminiWeekly],
+            matchedUsages: matchedUsages,
+            observedAt: now,
+            in: &denseStore
+        )
+        let compactedWeekly = denseUpdate.retained.filter { $0.windowId == "gemini-weekly" }
+        #expect(compactedWeekly.count <= 240)
+        // Earliest sample of cycle 1, peak of cycle 1, and earliest cost anchor of cycle 2 must all survive compaction
+        #expect(compactedWeekly.first?.timestamp == denseSamples.first?.timestamp)
+        #expect(compactedWeekly.contains { $0.resetsAt == prevReset && abs($0.usedPercent - 59.7) < 0.01 })
+        #expect(compactedWeekly.contains { $0.resetsAt == curReset && $0.observedCostUSD == 0.5 })
+    }
+
+    @Test("PricingCatalog normalizes dot versions, anchors short model tokens, aligns contextWindow precedence, and rejects non-finite inputs")
+    func testPricingDotVersionMatchingBoundariesAndContextWindowSafety() {
+        var catalog = PricingCatalog.defaultCatalog
+
+        // Dot-versioned Claude IDs must resolve to specific 4.6/4.5 rates ($5/M) instead of generic claude-opus ($15/M)
+        let opus46 = catalog.rate(for: "claude-opus-4.6")
+        #expect(opus46.pattern == "claude-opus-4-6")
+        #expect(opus46.inputPerMillion == 5.0)
+        let opus45 = catalog.rate(for: "claude-opus-4.5")
+        #expect(opus45.pattern == "claude-opus-4-5")
+        #expect(opus45.inputPerMillion == 5.0)
+        let sonnet45 = catalog.rate(for: "claude-sonnet-4.5")
+        #expect(sonnet45.pattern == "claude-sonnet-4-5")
+
+        // Short patterns like `o3`/`o1` must respect token boundaries (no false hit on `gemini-pro3` or `demo1-chat`)
+        let pro3Rate = catalog.rate(for: "gemini-pro3")
+        #expect(pro3Rate.pattern != "o3")
+        let demo1Rate = catalog.rate(for: "demo1-chat")
+        #expect(demo1Rate.pattern != "o1")
+        #expect(catalog.rate(for: "o3").pattern == "o3")
+        #expect(catalog.rate(for: "openai/o3-mini").pattern == "o3-mini")
+
+        // `contextWindowLimit(for:)` must honor longest-match precedence between synced and built-in rules
+        catalog.syncedRates = [
+            "claude-sonnet-4-6-extended": ModelRate(
+                pattern: "claude-sonnet-4-6-extended",
+                displayName: "Claude Sonnet 4.6 Extended",
+                provider: .anthropic,
+                inputPerMillion: 3.0,
+                cacheReadPerMillion: 0.3,
+                cacheWritePerMillion: 3.75,
+                outputPerMillion: 15.0,
+                source: .modelsDev,
+                contextWindowTokens: 500_000
+            )
+        ]
+        #expect(catalog.contextWindowLimit(for: "claude-sonnet-4-6-extended") == 500_000)
+
+        // Safe context window input parsing: never crash on infinity/overflow and never return 0
+        #expect(PricingCatalog.parseContextWindowInput("1e309") == nil)
+        #expect(PricingCatalog.parseContextWindowInput("inf") == nil)
+        #expect(PricingCatalog.parseContextWindowInput("NaN") == nil)
+        #expect(PricingCatalog.parseContextWindowInput("-500") == nil)
+        #expect(PricingCatalog.parseContextWindowInput("0.0001k") == nil)
+        #expect(PricingCatalog.parseContextWindowInput("99999999999999999999k") == nil)
+        #expect(PricingCatalog.parseContextWindowInput("200k") == 200_000)
+        #expect(PricingCatalog.parseContextWindowInput("1m") == 1_048_576)
+        #expect(PricingCatalog.parseContextWindowInput("512K") == 524_288)
+    }
+
+    @Test("AntigravityTelemetryReader safely rejects overflowing protobuf lengths and invalid wire types")
+    func testProtobufOverflowAndMaliciousLengthDelimitedSafety() {
+        // Field 1, wireType 2 (tag = 0x0A), followed by huge varint length (Int64.max) that would overflow offset + len
+        let overflowingBytes = Data([0x0A, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F, 0x01, 0x02])
+        #expect(AntigravityTelemetryReader.decodeStepMetadata(overflowingBytes, stepIndex: 1) == nil)
+
+        // Field 1, invalid wireType 7 (tag = 0x0F): skipField fails and outer loop must break cleanly instead of spinning
+        let invalidWireBytes = Data([0x0F, 0x01, 0x02, 0x03])
+        #expect(AntigravityTelemetryReader.decodeStepMetadata(invalidWireBytes, stepIndex: 2) == nil)
+    }
+
+    @Test("UsageAnalytics exports local-timezone CSV, bounds future timestamps, and handles DST 23h/25h hourly series")
+    func testAnalyticsTimezoneCSVAndDSTHourlyAndFutureCutoff() throws {
+        // 1. UTC+8 CSV date formatting must NOT shift midnight back by 1 day
+        var shanghaiCal = Calendar(identifier: .gregorian)
+        shanghaiCal.timeZone = try #require(TimeZone(identifier: "Asia/Shanghai"))
+        let dayStart = try #require(shanghaiCal.date(from: DateComponents(year: 2026, month: 12, day: 15, hour: 0, minute: 0)))
+        let eventInDay = try #require(shanghaiCal.date(from: DateComponents(year: 2026, month: 12, day: 15, hour: 9, minute: 30)))
+        let futureTomorrow = try #require(shanghaiCal.date(from: DateComponents(year: 2026, month: 12, day: 16, hour: 12, minute: 0)))
+
+        let usage1 = TokenUsage(inputTokens: 1000, outputTokens: 200)
+        let usageFuture = TokenUsage(inputTokens: 9999, outputTokens: 999)
+        let ev1 = UsageEvent(id: "e1", timestamp: eventInDay, source: .codex, sessionId: "s1", model: "gpt-5", projectName: "Toki", usage: usage1)
+        let evFuture = UsageEvent(id: "e2", timestamp: futureTomorrow, source: .codex, sessionId: "s1", model: "gpt-5", projectName: "Toki", usage: usageFuture)
+        let session = SessionSummary(
+            id: "codex:s1", sessionId: "s1", source: .codex, title: "TZ Test", projectName: "Toki",
+            filePath: "/tmp/tz.jsonl", fileSize: 100, fileModifiedAt: eventInDay,
+            startedAt: eventInDay, updatedAt: eventInDay, models: ["gpt-5"], primaryModel: "gpt-5",
+            messageCount: 2, turnCount: 2, toolCallCount: 0, totalUsage: usage1 + usageFuture,
+            usageEvents: [ev1, evFuture]
+        )
+
+        // `.last7Days` must exclude tomorrow's future event and export local date `2026-12-15` (not `2026-12-14`)
+        let snap7 = UsageAnalyticsEngine.compute(
+            sessions: [session],
+            timeRange: .last7Days,
+            pricing: .defaultCatalog,
+            referenceDate: eventInDay,
+            calendar: shanghaiCal,
+            heatmapWeeks: 0
+        )
+        #expect(snap7.totalUsage == usage1)
+        #expect(snap7.activeDays == 1)
+        let csv7 = snap7.exportCSV(pricing: .defaultCatalog, timeRange: .last7Days, calendar: shanghaiCal)
+        #expect(csv7.contains("Daily,2026-12-15,"))
+        #expect(!csv7.contains("Daily,2026-12-14,"))
+        #expect(dayStart <= eventInDay)
+
+        // 2. DST Spring-Forward (America/Los_Angeles 2026-03-08 has 23 hours; 02:00 does not exist)
+        var laCal = Calendar(identifier: .gregorian)
+        laCal.timeZone = try #require(TimeZone(identifier: "America/Los_Angeles"))
+        let dstSpringRef = try #require(laCal.date(from: DateComponents(year: 2026, month: 3, day: 8, hour: 15, minute: 0)))
+        let dstSpring930 = try #require(laCal.date(from: DateComponents(year: 2026, month: 3, day: 8, hour: 9, minute: 30)))
+        let springSession = SessionSummary(
+            id: "claude:spring", sessionId: "spring", source: .claudeCode, title: "DST Spring", projectName: "Toki",
+            filePath: "/tmp/spring.jsonl", fileSize: 50, fileModifiedAt: dstSpring930,
+            startedAt: dstSpring930, updatedAt: dstSpring930, models: ["claude-sonnet-4-6"], primaryModel: "claude-sonnet-4-6",
+            messageCount: 1, turnCount: 1, toolCallCount: 0, totalUsage: usage1,
+            usageEvents: [UsageEvent(id: "sp1", timestamp: dstSpring930, source: .claudeCode, sessionId: "spring", model: "claude-sonnet-4-6", projectName: "Toki", usage: usage1)]
+        )
+        let springSnap = UsageAnalyticsEngine.compute(
+            sessions: [springSession], timeRange: .today, pricing: .defaultCatalog,
+            referenceDate: dstSpringRef, calendar: laCal, heatmapWeeks: 0
+        )
+        #expect(springSnap.hourlySeries.count == 23)
+        let nonZeroSpring = springSnap.hourlySeries.filter { !$0.usage.isZero }
+        #expect(nonZeroSpring.count == 1)
+        #expect(laCal.component(.hour, from: nonZeroSpring[0].date) == 9)
+
+        // 3. DST Fall-Back (America/Los_Angeles 2026-11-01 has 25 hours; two distinct 01:00 hours)
+        let dstFallStart = try #require(laCal.date(from: DateComponents(year: 2026, month: 11, day: 1, hour: 0, minute: 0)))
+        let first1AM = dstFallStart.addingTimeInterval(3600 + 600)   // 01:10 PDT
+        let second1AM = dstFallStart.addingTimeInterval(7200 + 600)  // 01:10 PST
+        let fallRef = dstFallStart.addingTimeInterval(12 * 3600)
+        let fallUsageA = TokenUsage(inputTokens: 111, outputTokens: 11)
+        let fallUsageB = TokenUsage(inputTokens: 222, outputTokens: 22)
+        let fallSession = SessionSummary(
+            id: "claude:fall", sessionId: "fall", source: .claudeCode, title: "DST Fall", projectName: "Toki",
+            filePath: "/tmp/fall.jsonl", fileSize: 50, fileModifiedAt: second1AM,
+            startedAt: first1AM, updatedAt: second1AM, models: ["claude-sonnet-4-6"], primaryModel: "claude-sonnet-4-6",
+            messageCount: 2, turnCount: 2, toolCallCount: 0, totalUsage: fallUsageA + fallUsageB,
+            usageEvents: [
+                UsageEvent(id: "f1", timestamp: first1AM, source: .claudeCode, sessionId: "fall", model: "claude-sonnet-4-6", projectName: "Toki", usage: fallUsageA),
+                UsageEvent(id: "f2", timestamp: second1AM, source: .claudeCode, sessionId: "fall", model: "claude-sonnet-4-6", projectName: "Toki", usage: fallUsageB)
+            ]
+        )
+        let fallSnap = UsageAnalyticsEngine.compute(
+            sessions: [fallSession], timeRange: .today, pricing: .defaultCatalog,
+            referenceDate: fallRef, calendar: laCal, heatmapWeeks: 0
+        )
+        #expect(fallSnap.hourlySeries.count == 25)
+        let nonZeroFall = fallSnap.hourlySeries.filter { !$0.usage.isZero }
+        #expect(nonZeroFall.count == 2)
+        #expect(nonZeroFall[0].usage == fallUsageA)
+        #expect(nonZeroFall[1].usage == fallUsageB)
+    }
+
+    @Test("Parsers isolate colliding Claude subagent filenames, deduplicate Antigravity duplicate step_index, and handle Codex structured errors & resets")
+    func testParsersSubagentKeysDuplicateStepIndexAndCodexResets() throws {
+        let fm = FileManager.default
+        let root = try makeTempDir()
+        defer { try? fm.removeItem(at: root) }
+
+        // 1. ClaudeCodeParser: two subagents with identical filename under different parent sessions must not collide
+        let subA = root.appendingPathComponent("projA/parent-a/subagents/agent-worker.jsonl")
+        let subB = root.appendingPathComponent("projA/parent-b/subagents/agent-worker.jsonl")
+        try fm.createDirectory(at: subA.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.createDirectory(at: subB.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let claudeLineA = #"{"type":"assistant","isSidechain":true,"sessionId":"parent-a","requestId":"ra1","timestamp":"2026-12-14T10:00:00Z","message":{"id":"ma1","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"Task A"}],"usage":{"input_tokens":100,"output_tokens":50}}}"#
+        let claudeLineB = #"{"type":"assistant","isSidechain":true,"sessionId":"parent-b","requestId":"rb1","timestamp":"2026-12-14T10:01:00Z","message":{"id":"mb1","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"Task B"}],"usage":{"input_tokens":200,"output_tokens":60}}}"#
+        try (claudeLineA + "\n").write(to: subA, atomically: true, encoding: .utf8)
+        try (claudeLineB + "\n").write(to: subB, atomically: true, encoding: .utf8)
+
+        let claudeParser = ClaudeCodeParser()
+        // Verify trailing slash on root path still discovers files
+        let discovered = claudeParser.discoverSessionFiles(in: [root.path + "/"])
+        #expect(discovered.count == 2)
+        let fileA = try #require(discovered.first { $0.filePath.contains("parent-a") })
+        let fileB = try #require(discovered.first { $0.filePath.contains("parent-b") })
+        let sumA = try #require(try claudeParser.parseSummary(file: fileA))
+        let sumB = try #require(try claudeParser.parseSummary(file: fileB))
+        #expect(sumA.id != sumB.id)
+        #expect(sumA.sessionId != sumB.sessionId)
+        #expect(sumA.parentSessionId == "parent-a")
+        #expect(sumB.parentSessionId == "parent-b")
+        #expect(sumA.usageEvents.first?.sessionId == sumA.sessionId)
+        #expect(sumB.usageEvents.first?.sessionId == sumB.sessionId)
+
+        // 2. AntigravityParser: duplicate step_index (RUNNING -> DONE) must not double-count messages/tools or create duplicate IDs
+        let agFile = root.appendingPathComponent("ag-dup/.system_generated/logs/transcript_full.jsonl")
+        try fm.createDirectory(at: agFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let agLines = [
+            #"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-14T10:00:00Z","content":"Run git status"}"#,
+            #"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"RUNNING","created_at":"2026-12-14T10:00:01Z","model":"gemini-3-pro","input_tokens":500,"cache_read_tokens":0,"output_tokens":50,"content":"Working...","tool_calls":[{"name":"run_command","args":{"CommandLine":"git status"}}]}"#,
+            #"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-14T10:00:03Z","model":"gemini-3-pro","input_tokens":500,"cache_read_tokens":0,"output_tokens":120,"content":"Done.","tool_calls":[{"name":"run_command","args":{"CommandLine":"git status"}}]}"#,
+            #"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-14T10:00:04Z","content":"fatal: not a git repository"}"#
+        ].joined(separator: "\n") + "\n"
+        try agLines.write(to: agFile, atomically: true, encoding: .utf8)
+
+        let agParser = AntigravityParser()
+        let agDiscovered = try #require(agParser.discoverSessionFiles(in: [root.path]).first)
+        let agSum = try #require(try agParser.parseSummary(file: agDiscovered))
+        #expect(agSum.messageCount == 2) // 1 user + 1 deduplicated planner step
+        #expect(agSum.toolCallCount == 1)
+        let rcStat = try #require(agSum.toolStats.first { $0.name == "run_command" })
+        #expect(rcStat.callCount == 1)
+        #expect(rcStat.errorCount == 1) // `fatal:` caught by broadened ASCII filter
+        let agTranscript = try agParser.parseTranscript(filePath: agFile.path, sessionId: agSum.sessionId)
+        let uniqueMsgIds = Set(agTranscript.messages.map(\.id))
+        #expect(uniqueMsgIds.count == agTranscript.messages.count)
+        #expect(agTranscript.messages.first(where: { $0.id == "ag-a-1" })?.text == "Done.")
+
+        // 3. CodexParser: structured JSON tool error output & cumulative reset without last_token_usage
+        let codexFile = root.appendingPathComponent("rollout-2026-12-14.jsonl")
+        let codexLines = [
+            #"{"timestamp":"2026-12-14T11:00:00Z","type":"session_meta","payload":{"id":"codex-reset","cwd":"/tmp/demo"}}"#,
+            #"{"timestamp":"2026-12-14T11:00:01Z","type":"turn_context","payload":{"model":"gpt-5-codex"}}"#,
+            #"{"timestamp":"2026-12-14T11:00:02Z","type":"response_item","payload":{"type":"function_call","call_id":"fc1","name":"shell","arguments":"{\"cmd\":\"false\"}"}}"#,
+            #"{"timestamp":"2026-12-14T11:00:03Z","type":"response_item","payload":{"type":"function_call_output","call_id":"fc1","output":{"exit_code":1,"stderr":"boom"}}}"#,
+            #"{"timestamp":"2026-12-14T11:00:04Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000,"cached_input_tokens":0,"output_tokens":200}}}}"#,
+            // Counter drops to 300/50 without last_token_usage (cumulative reset)
+            #"{"timestamp":"2026-12-14T11:00:10Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":300,"cached_input_tokens":0,"output_tokens":50}}}}"#
+        ].joined(separator: "\n") + "\n"
+        try codexLines.write(to: codexFile, atomically: true, encoding: .utf8)
+
+        let codexParser = CodexParser()
+        let codexDisc = try #require(codexParser.discoverSessionFiles(in: [root.path]).first { $0.filePath.contains("rollout-2026-12-14") })
+        let codexSum = try #require(try codexParser.parseSummary(file: codexDisc))
+        #expect(codexSum.totalUsage.inputTokens == 1300)
+        #expect(codexSum.totalUsage.outputTokens == 250)
+        #expect(codexSum.toolStats.first(where: { $0.name == "shell" })?.errorCount == 1)
+        let codexTranscript = try codexParser.parseTranscript(filePath: codexFile.path, sessionId: codexSum.sessionId)
+        let transcriptOut = codexTranscript.messages.compactMap(\.usage).reduce(0) { $0 + $1.outputTokens }
+        #expect(transcriptOut == 250)
+    }
+
+    @Test("SessionDiffBuilder aligns leading turns, handles /dev/null and Delete File patches, and preserves large fallback line counts")
+    func testSessionDiffBuilderDeletionsTurnAlignmentAndLargeFallback() {
+        let unifiedDeletePatch = """
+        diff --git a/Sources/Keep.swift b/Sources/Keep.swift
+        --- a/Sources/Keep.swift
+        +++ b/Sources/Keep.swift
+        @@ -1 +1 @@
+        -let a = 1
+        +let a = 2
+        diff --git a/Sources/Removed.swift b/Sources/Removed.swift
+        --- a/Sources/Removed.swift
+        +++ /dev/null
+        @@ -1,2 +0,0 @@
+        -let dead1 = true
+        -let dead2 = false
+        """
+        let applyPatchDeleteAndMove = """
+        *** Begin Patch
+        *** Delete File: Sources/Gone.swift
+        *** Update File: Sources/OldName.swift
+        *** Move to: Sources/NewName.swift
+        @@
+        -old
+        +new
+        *** End Patch
+        """
+        let messages = [
+            TranscriptMessage(id: "sys-0", role: .system, text: "Init"),
+            TranscriptMessage(
+                id: "asst-0",
+                role: .assistant,
+                toolCalls: [
+                    ToolCallItem(id: "tc0", name: "apply_patch", argumentsPreview: "patch", rawArguments: unifiedDeletePatch)
+                ]
+            ),
+            TranscriptMessage(id: "user-1", role: .user, text: "Now clean up"),
+            TranscriptMessage(
+                id: "asst-1",
+                role: .assistant,
+                toolCalls: [
+                    ToolCallItem(id: "tc1", name: "apply_patch", argumentsPreview: "patch", rawArguments: applyPatchDeleteAndMove)
+                ]
+            )
+        ]
+
+        let diffs = SessionDiffBuilder.buildDiffs(from: messages, projectPath: "/repo")
+        let keep = diffs.values.first { $0.fileName == "Keep.swift" }
+        let removed = diffs.values.first { $0.fileName == "Removed.swift" }
+        let gone = diffs.values.first { $0.fileName == "Gone.swift" }
+        let renamed = diffs.values.first { $0.fileName == "NewName.swift" }
+
+        #expect(keep?.totalAdded == 1 && keep?.totalRemoved == 1)
+        #expect(keep?.hunks.first?.turnIndex == 1)
+        #expect(removed?.hunks.first?.action == "删除")
+        #expect(removed?.totalRemoved == 2)
+        #expect(gone?.hunks.first?.action == "删除")
+        #expect(gone?.hunks.first?.turnIndex == 2) // First `.user` after leading non-user starts Turn 2!
+        #expect(renamed?.hunks.first?.action == "重命名")
+        #expect(renamed?.totalAdded == 1 && renamed?.totalRemoved == 1)
+
+        // Large-edit fallback (500 x 500 > 160,000) reports true added/removed counts and an omission header
+        let oldBig = (0..<500).map { "old-line-\($0)" }.joined(separator: "\n")
+        let newBig = (0..<450).map { "new-line-\($0)" }.joined(separator: "\n")
+        let bigDiff = SessionDiffBuilder.computeLineDiff(oldText: oldBig, newText: newBig)
+        #expect(bigDiff.removed == 500)
+        #expect(bigDiff.added == 450)
+        #expect(bigDiff.lines.contains { $0.kind == .hunkHeader && $0.text.contains("省略") })
+    }
+
+    @Test("SessionIndexStore negatively caches empty files and SessionSearchIndex pushes allowedSessionIds to SQL, ignores operators, and syncs annotations")
+    func testSessionIndexStoreNegativeCachingAndSearchIndexFixes() async throws {
+        let fm = FileManager.default
+        let root = try makeTempDir()
+        defer { try? fm.removeItem(at: root) }
+
+        // 1. Negative caching of metadata-only `.jsonl` file where parseSummary returns nil
+        let metaOnlyFile = root.appendingPathComponent("meta-only.jsonl")
+        try #"{"type":"summary","summary":"snapshot only"}"#.appending("\n").write(to: metaOnlyFile, atomically: true, encoding: .utf8)
+        let cacheURL = root.appendingPathComponent("index.plist")
+        let store = SessionIndexStore(cacheURL: cacheURL)
+        let configs = [SourceConfiguration(source: .claudeCode, isEnabled: true, customPaths: [root.path])]
+
+        let firstScan = await store.scan(configurations: configs)
+        #expect(firstScan.parsedFileCount == 1)
+        #expect(firstScan.sessions.isEmpty)
+        let secondScan = await store.scan(configurations: configs)
+        #expect(secondScan.parsedFileCount == 0)
+        #expect(secondScan.cacheHitCount == 1)
+
+        // 2. FTS5 search fixes: punctuation operators, SQL allowedSessionIds pushdown past 240 rows, and annotation sync
+        let prolificFile = root.appendingPathComponent("prolific.jsonl")
+        let starredFile = root.appendingPathComponent("starred.jsonl")
+        var prolificLines: [String] = []
+        for i in 0..<260 {
+            prolificLines.append(#"{"type":"assistant","sessionId":"prolific-s","requestId":"p\#(i)","timestamp":"2026-12-14T12:00:00Z","message":{"id":"pm\#(i)","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"needle = 1 repeated block \#(i)"}],"usage":{"input_tokens":10,"output_tokens":5}}}"#)
+        }
+        try (prolificLines.joined(separator: "\n") + "\n").write(to: prolificFile, atomically: true, encoding: .utf8)
+        try (#"{"type":"assistant","sessionId":"starred-s","requestId":"st1","timestamp":"2026-12-10T08:00:00Z","message":{"id":"sm1","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"needle = 1 inside starred session"}],"usage":{"input_tokens":10,"output_tokens":5}}}"# + "\n").write(to: starredFile, atomically: true, encoding: .utf8)
+
+        let parser = ClaudeCodeParser()
+        let files = parser.discoverSessionFiles(in: [root.path])
+        let summaries = files.compactMap { try? parser.parseSummary(file: $0) }
+        let starredSummary = try #require(summaries.first { $0.sessionId == "starred-s" })
+
+        let dbURL = root.appendingPathComponent("fts.sqlite")
+        let searchIndex = SessionSearchIndex(databaseURL: dbURL)
+        _ = await searchIndex.syncIndex(sessions: summaries)
+
+        // Operator query `"needle = 1"` must ignore standalone `=` and still match both sessions
+        let opHits = await searchIndex.search(query: "needle = 1", limit: 10)
+        #expect(opHits.count == 2)
+
+        // Filtering to only the older starred session must NOT be dropped even though `prolific-s` has 260 docs > 240
+        let starredOnlyHits = await searchIndex.search(query: "needle", allowedSessionIds: [starredSummary.id], limit: 10)
+        #expect(starredOnlyHits.count == 1)
+        #expect(starredOnlyHits[0].sessionId == starredSummary.id)
+
+        // Re-running syncIndex with a new annotation on an unchanged file must index the annotation
+        let ann = SessionAnnotation(sessionId: starredSummary.id, isStarred: true, tags: ["architecture"], note: "quantum-cache-fix")
+        _ = await searchIndex.syncIndex(sessions: summaries, annotations: [starredSummary.id: ann])
+        let noteHits = await searchIndex.search(query: "quantum-cache-fix", scope: .notes)
+        #expect(noteHits.count == 1)
+        #expect(noteHits[0].sessionId == starredSummary.id)
+    }
+
+    @Test("ToolUsageAnalytics filters inventory by sourceFilter, avoids MCP prefix/plugin cross-attribution, and keeps true plugin sessionCount > 8")
+    func testToolUsageAnalyticsSourceFilterMCPAttributionAndPluginSessionCount() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+
+        let agSkill = InstalledSkill(
+            name: "ag-only-skill", folderName: "ag-only-skill", description: "",
+            provider: .antigravity, scope: .userGlobal,
+            directoryPath: "/tmp/.gemini/skills/ag-only-skill", skillFilePath: "/tmp/.gemini/skills/ag-only-skill/SKILL.md",
+            isSymlink: false, totalSizeBytes: 10, fileCount: 1, modifiedAt: now, bodyMarkdown: ""
+        )
+        let codexSkill = InstalledSkill(
+            name: "codex-skill", folderName: "codex-skill", description: "",
+            provider: .codex, scope: .plugin, pluginName: "acme",
+            directoryPath: "/tmp/.codex/plugins/acme/skills/codex-skill", skillFilePath: "/tmp/.codex/plugins/acme/skills/codex-skill/SKILL.md",
+            isSymlink: false, totalSizeBytes: 10, fileCount: 1, modifiedAt: now, bodyMarkdown: ""
+        )
+        let gitMCP = InstalledMCPServer(
+            name: "git", provider: .codex, scope: .userGlobal, transport: .stdio,
+            endpoint: "git-mcp", configFilePath: "/tmp/codex.toml"
+        )
+        let acmeDocsMCP = InstalledMCPServer(
+            name: "docs", provider: .codex, scope: .plugin, pluginName: "acme",
+            transport: .stdio, endpoint: "acme-docs", configFilePath: "/tmp/acme/mcp.json"
+        )
+        let acmeDbMCP = InstalledMCPServer(
+            name: "db", provider: .codex, scope: .plugin, pluginName: "acme",
+            transport: .stdio, endpoint: "acme-db", configFilePath: "/tmp/acme/mcp.json"
+        )
+        let acmePlugin = InstalledPlugin(
+            identifier: "acme", displayName: "acme", description: "",
+            provider: .codex, scope: .plugin, directoryPath: "/tmp/.codex/plugins/acme",
+            isEnabled: true, isSymlink: false,
+            skills: [codexSkill], mcpServers: [acmeDocsMCP, acmeDbMCP],
+            totalSizeBytes: 100, modifiedAt: now
+        )
+        let inventory = ExtensionsInventory(
+            plugins: [acmePlugin],
+            standaloneSkills: [agSkill],
+            builtInSkills: [],
+            mcpServers: [gitMCP, acmeDocsMCP, acmeDbMCP],
+            scannedAt: now
+        )
+
+        // 12 distinct Codex sessions calling `codex-skill`, `mcp__acme_docs__search`, and `mcp__github__list_prs`
+        var sessions: [SessionSummary] = []
+        for i in 0..<12 {
+            let ts = now.addingTimeInterval(-Double(i) * 3600)
+            sessions.append(SessionSummary(
+                id: "codex:s-\(i)", sessionId: "s-\(i)", source: .codex, title: "Session \(i)", projectName: "Toki",
+                filePath: "/tmp/s-\(i).jsonl", fileSize: 100, fileModifiedAt: ts,
+                startedAt: ts, updatedAt: ts, models: ["gpt-5"], primaryModel: "gpt-5",
+                messageCount: 2, turnCount: 1, toolCallCount: 2,
+                toolStats: [
+                    SessionToolStat(name: "mcp__acme_docs__search", callCount: 1, errorCount: 0),
+                    SessionToolStat(name: "mcp__github__list_prs", callCount: 1, errorCount: 0)
+                ],
+                invokedSkills: ["codex-skill"],
+                totalUsage: .zero,
+                usageEvents: []
+            ))
+        }
+
+        let profile = ToolUsageAnalyticsEngine.compute(
+            sessions: sessions, inventory: inventory, horizon: .last30Days,
+            sourceFilter: .codex, referenceDate: now
+        )
+
+        // Antigravity-only skill must be excluded when filtering to `.codex`
+        #expect(!profile.skillAudits.contains { $0.skill.name == "ag-only-skill" })
+        // `mcp__github__list_prs` must NOT falsely match `git`, and `mcp__acme_docs__search` must match ONLY `docs`, not `db`
+        #expect(profile.mcpUsageById[gitMCP.id]?.callCount == 0)
+        #expect(profile.mcpUsageById[acmeDocsMCP.id]?.callCount == 12)
+        #expect(profile.mcpUsageById[acmeDbMCP.id]?.callCount == 0)
+        // Plugin sessionCount must preserve exact 12 sessions (not capped at 8!)
+        #expect(profile.pluginUsageById[acmePlugin.id]?.sessionCount == 12)
+    }
+
+    @Test("SkillManager TOML parser, plugin override isolation, safe removal guards, YAML escaping, StatusLine corrupt JSON protection, and LocalGit basename disambiguation")
+    func testSkillManagerTOMLParsingOverrideIsolationAndSafetyGuards() throws {
+        let fm = FileManager.default
+        let root = try makeTempDir()
+        defer { try? fm.removeItem(at: root) }
+
+        // 1. Codex TOML parser: inline comments, quoted dotted names, subtable exclusion, multi-line & comma-bearing args
+        let toml = """
+        [mcp_servers."foo.bar"] # inline comment
+        command = "npx" # trailing comment
+        args = [
+            "-y",
+            "@acme/mcp-server", # arg comment
+            "--filter=a,b"
+        ]
+        enabled = true # active
+
+        [mcp_servers."foo.bar".http_headers]
+        url = "https://should-not-overwrite.example.com"
+
+        [mcp_servers.disabled_srv]
+        url = "https://disabled.example.com" # comment
+        enabled = false # disabled
+        """
+        let parsedMCPs = SkillManager.parseCodexTOMLMCPConfig(toml, configFilePath: "/tmp/config.toml")
+        #expect(parsedMCPs.count == 2)
+        let fooBar = try #require(parsedMCPs.first { $0.name == "foo.bar" })
+        #expect(fooBar.transport == .stdio)
+        #expect(fooBar.command == "npx")
+        #expect(fooBar.args == ["-y", "@acme/mcp-server", "--filter=a,b"])
+        #expect(fooBar.isEnabled == true)
+        let disabledSrv = try #require(parsedMCPs.first { $0.name == "disabled_srv" })
+        #expect(disabledSrv.transport == .http)
+        #expect(disabledSrv.endpoint == "https://disabled.example.com")
+        #expect(disabledSrv.isEnabled == false)
+
+        // 2. Antigravity plugin override must NOT leak into Claude Code plugins with the same folder name
+        let agConfigDir = root.appendingPathComponent(".gemini/config", isDirectory: true)
+        let agPluginDir = agConfigDir.appendingPathComponent("plugins/shared-plugin", isDirectory: true)
+        let claudePluginDir = root.appendingPathComponent(".claude/plugins/shared-plugin", isDirectory: true)
+        try fm.createDirectory(at: agPluginDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: claudePluginDir, withIntermediateDirectories: true)
+        try #"{"plugins":{"shared-plugin":{"enabled":false}}}"#.write(to: agConfigDir.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+        try #"{"name":"shared-plugin"}"#.write(to: agPluginDir.appendingPathComponent("plugin.json"), atomically: true, encoding: .utf8)
+        try #"{"name":"shared-plugin"}"#.write(to: claudePluginDir.appendingPathComponent("plugin.json"), atomically: true, encoding: .utf8)
+
+        let inv = SkillManager.scanInventorySync(homeDirectory: root.path)
+        let agPlug = try #require(inv.plugins.first { $0.provider == .antigravity && $0.identifier == "shared-plugin" })
+        let claudePlug = try #require(inv.plugins.first { $0.provider == .claudeCode && $0.identifier == "shared-plugin" })
+        #expect(agPlug.isEnabled == false)
+        #expect(claudePlug.isEnabled == true)
+
+        // 3. SkillManager.removeSkill refuses paths outside a `skills` container
+        let arbitraryDir = root.appendingPathComponent("Documents/MyProject", isDirectory: true)
+        try fm.createDirectory(at: arbitraryDir, withIntermediateDirectories: true)
+        try "# Not a managed skill".write(to: arbitraryDir.appendingPathComponent("SKILL.md"), atomically: true, encoding: .utf8)
+        let fakeSkill = InstalledSkill(
+            name: "MyProject", folderName: "MyProject", description: "",
+            provider: .universal, scope: .workspace, directoryPath: arbitraryDir.path,
+            skillFilePath: arbitraryDir.appendingPathComponent("SKILL.md").path,
+            isSymlink: false, totalSizeBytes: 20, fileCount: 1, modifiedAt: Date(), bodyMarkdown: ""
+        )
+        #expect(throws: SkillManagerError.self) {
+            try SkillManager.removeSkill(fakeSkill, moveToTrash: false)
+        }
+        #expect(fm.fileExists(atPath: arbitraryDir.path) == true)
+
+        // 4. SessionKnowledgeDistiller escapes backslashes before quotes in YAML frontmatter
+        let dummySession = SessionSummary(
+            id: "codex:k1", sessionId: "k1", source: .codex, title: "Escape Test", projectName: "Toki",
+            filePath: "/tmp/k1.jsonl", fileSize: 10, fileModifiedAt: Date(),
+            startedAt: Date(), updatedAt: Date(), models: ["gpt-5"], primaryModel: "gpt-5",
+            messageCount: 1, turnCount: 1, toolCallCount: 0, totalUsage: .zero, usageEvents: []
+        )
+        let trickyAnn = SessionAnnotation(sessionId: dummySession.id, note: #"Fix C:\Users\dev\"quoted" path"#)
+        let draft = SessionKnowledgeDistiller.distillSkillDraft(
+            session: dummySession,
+            readerModel: SessionReaderModel.build(from: SessionTranscript(sessionId: "k1", source: .codex, messages: []), projectPath: nil),
+            annotation: trickyAnn
+        )
+        #expect(draft.markdown.contains(#"description: "Fix C:\\Users\\dev\\\"quoted\" path""#))
+
+        // 5. StatusLineBridgeManager.install refuses to overwrite corrupt settings.json
+        let claudeDir = root.appendingPathComponent(".claude", isDirectory: true)
+        try fm.createDirectory(at: claudeDir, withIntermediateDirectories: true)
+        let corruptSettingsURL = claudeDir.appendingPathComponent("settings.json")
+        let corruptText = "{ invalid json // trailing comment }"
+        try corruptText.write(to: corruptSettingsURL, atomically: true, encoding: .utf8)
+        #expect(throws: StatusLineBridgeError.self) {
+            _ = try StatusLineBridgeManager.install(for: .claudeCode, homeDirectory: root.path, appSupport: root.appendingPathComponent("support"))
+        }
+        #expect((try? String(contentsOf: corruptSettingsURL, encoding: .utf8)) == corruptText)
+
+        // 6. LocalGitSummary.project(matchingProjectPath:projectName:) resolves colliding basenames by exact path
+        let workRepo = LocalGitProjectStats(projectName: "work/app", repoRoot: "/Users/dev/work/app", remoteGitHubURL: "https://github.com/org/work-app")
+        let personalRepo = LocalGitProjectStats(projectName: "personal/app", repoRoot: "/Users/dev/personal/app", remoteGitHubURL: "https://github.com/me/personal-app")
+        let localSummary = LocalGitSummary(
+            projectsByName: ["work/app": workRepo, "personal/app": personalRepo],
+            daysByDateKey: [:],
+            scannedRepoCount: 2
+        )
+        #expect(localSummary.project(matchingProjectPath: "/Users/dev/personal/app/Sources", projectName: "app")?.remoteGitHubURL == "https://github.com/me/personal-app")
+        #expect(localSummary.project(matchingProjectPath: "/Users/dev/work/app", projectName: "app")?.remoteGitHubURL == "https://github.com/org/work-app")
+    }
 }

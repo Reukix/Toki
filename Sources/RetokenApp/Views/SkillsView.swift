@@ -97,7 +97,7 @@ struct SkillsView: View {
     @State private var searchQuery: String = ""
     @State private var onlyUnusedFilter: Bool = false
     @State private var sortByUsage: Bool = false
-    @State private var expandedBundleIds: Set<String> = []
+    @State private var toggledBundleIds: Set<String> = []
     @FocusState private var isSearchFocused: Bool
 
     @State private var selectedPluginId: String? = nil
@@ -123,7 +123,18 @@ struct SkillsView: View {
     private var toolProfile: ToolUsageProfileSnapshot { appState.toolUsageProfile }
 
     private var inventorySignature: String {
-        "\(inventory.scannedAt.timeIntervalSinceReferenceDate)|\(inventory.plugins.count)|\(inventory.standaloneSkills.count)|\(inventory.mcpServers.count)|\(inventory.builtInSkills.count)|\(toolProfile.totalCalls)|\(toolProfile.activeSkillCount)|\(toolProfile.activeMCPCount)"
+        "\(inventory.scannedAt.timeIntervalSinceReferenceDate)|\(inventory.plugins.count)|\(inventory.standaloneSkills.count)|\(allUserSkillsCount)|\(inventory.mcpServers.count)|\(inventory.builtInSkills.count)|\(toolProfile.horizon.rawValue)|\(appState.toolUsageSourceFilter?.rawValue ?? "all")|\(toolProfile.totalCalls)|\(toolProfile.activeSkillCount)|\(toolProfile.activeMCPCount)"
+    }
+
+    private func ensureBundleExpanded(forSkillId skillId: String) {
+        if let group = cachedBundleGroups.first(where: { $0.skills.contains(where: { $0.id == skillId }) }) {
+            let defaultOpen = group.skills.count <= 4
+            if defaultOpen {
+                toggledBundleIds.remove(group.plugin.id)
+            } else {
+                toggledBundleIds.insert(group.plugin.id)
+            }
+        }
     }
 
     private func parentSingleSkillPackage(for skill: InstalledSkill) -> InstalledPlugin? {
@@ -266,6 +277,8 @@ struct SkillsView: View {
                         onlyUnusedFilter = false
                         searchQuery = ""
                         providerFilter = nil
+                        recomputeFilteredLists()
+                        ensureBundleExpanded(forSkillId: skill.id)
                         selectedSkillId = skill.id
                         activeTab = skill.scope == .builtIn ? .builtInSkills : .skills
                     },
@@ -402,6 +415,7 @@ struct SkillsView: View {
         recomputeFilteredLists()
         switch cat {
         case "skill":
+            ensureBundleExpanded(forSkillId: itemId)
             selectedSkillId = itemId
             activeTab = inventory.builtInSkills.contains(where: { $0.id == itemId }) ? .builtInSkills : .skills
         case "plugin":
@@ -637,14 +651,15 @@ struct SkillsView: View {
 
                             ForEach(bundles, id: \.plugin.id) { group in
                                 let plugin = group.plugin
-                                let isOpen = isSearching || expandedBundleIds.contains(plugin.id) || group.skills.count <= 4
+                                let defaultOpen = group.skills.count <= 4
+                                let isOpen = isSearching || (defaultOpen != toggledBundleIds.contains(plugin.id))
 
                                 VStack(spacing: 4) {
                                     Button {
-                                        if expandedBundleIds.contains(plugin.id) {
-                                            expandedBundleIds.remove(plugin.id)
+                                        if toggledBundleIds.contains(plugin.id) {
+                                            toggledBundleIds.remove(plugin.id)
                                         } else {
-                                            expandedBundleIds.insert(plugin.id)
+                                            toggledBundleIds.insert(plugin.id)
                                         }
                                     } label: {
                                         HStack(spacing: 8) {
@@ -1300,6 +1315,10 @@ struct SkillsView: View {
                                 } else if let pluginName = srv.pluginName,
                                           let parent = inventory.plugins.first(where: { $0.displayName == pluginName }) {
                                     Button {
+                                        onlyUnusedFilter = false
+                                        searchQuery = ""
+                                        providerFilter = nil
+                                        recomputeFilteredLists()
                                         selectedPluginId = parent.id
                                         activeTab = .plugins
                                     } label: {

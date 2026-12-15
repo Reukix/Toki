@@ -610,13 +610,18 @@ public enum QuotaForecastEngine {
             abs(a.timeIntervalSince(b)) <= 15 * 60
         }
 
-        // Start with archived completed cycles (excluding the currently active cycle)
+        func isIdleZeroArchived(_ rec: QuotaCycleRecord) -> Bool {
+            !rec.isLocalOnly && rec.peakUsedPercent < 0.05 && rec.totalTokens == 0 && rec.costUSD < 0.005 && rec.turnCount == 0
+        }
+
+        // Start with archived completed cycles (excluding the currently active cycle & idle 0% rolling ghosts)
         var records: [QuotaCycleRecord] = []
         for rec in archivedCycles where rec.windowId == window.id {
             if let cur = currentReset, isSameReset(rec.resetsAt, cur) {
                 continue
             }
             guard rec.resetsAt <= now.addingTimeInterval(60) else { continue }
+            guard !isIdleZeroArchived(rec) else { continue }
             // Refresh local usage from live sessions/pricing if available (taking max to preserve pruned history)
             if let ordered = orderedSourceSessions, let cat = pricing {
                 let live = computeCycleUsage(
@@ -675,7 +680,7 @@ public enum QuotaForecastEngine {
         // Recover any earlier completed cycles present in retained QuotaHistorySample entries
         var sampleGroups: [(resetsAt: Date, samples: [QuotaHistorySample])] = []
         for s in historySamples where s.windowId == window.id {
-            guard let sReset = s.resetsAt, sReset <= now else { continue }
+            guard let sReset = s.resetsAt, sReset <= now.addingTimeInterval(60) else { continue }
             if let cur = currentReset, isSameReset(sReset, cur) { continue }
             if records.contains(where: { isSameReset($0.resetsAt, sReset) }) { continue }
             if let idx = sampleGroups.firstIndex(where: { isSameReset($0.resetsAt, sReset) }) {
@@ -689,6 +694,11 @@ public enum QuotaForecastEngine {
             let sorted = group.samples.sorted { $0.timestamp < $1.timestamp }
             guard let last = sorted.last else { continue }
             let peak = sorted.map(\.usedPercent).max() ?? last.usedPercent
+            let sampleTok = sorted.compactMap(\.observedTokens).max() ?? 0
+            let sampleCost = sorted.compactMap(\.observedCostUSD).max() ?? 0
+            let sampleTurns = sorted.compactMap(\.observedTurnCount).max() ?? 0
+            // Skip untouched idle 0% rolling-window placeholders
+            guard peak >= 0.05 || sampleTok > 0 || sampleCost >= 0.005 || sampleTurns > 0 else { continue }
             let cStart = group.resetsAt.addingTimeInterval(-duration)
             let liveUsage: QuotaCycleUsage? = {
                 guard let ordered = orderedSourceSessions, let cat = pricing else { return nil }
@@ -702,9 +712,9 @@ public enum QuotaForecastEngine {
                     now: now
                 )
             }()
-            let tok = max(liveUsage?.totalTokens ?? 0, sorted.compactMap(\.observedTokens).max() ?? 0)
-            let cost = max(liveUsage?.costUSD ?? 0, sorted.compactMap(\.observedCostUSD).max() ?? 0)
-            let turns = max(liveUsage?.turnCount ?? 0, sorted.compactMap(\.observedTurnCount).max() ?? 0)
+            let tok = max(liveUsage?.totalTokens ?? 0, sampleTok)
+            let cost = max(liveUsage?.costUSD ?? 0, sampleCost)
+            let turns = max(liveUsage?.turnCount ?? 0, sampleTurns)
             let infCost = (peak >= 8.0 && cost >= 0.05) ? (cost / (peak / 100.0)) : nil
             let infTok = (peak >= 8.0 && tok >= 10_000) ? Int((Double(tok) / (peak / 100.0)).rounded()) : nil
             records.append(
@@ -732,6 +742,20 @@ public enum QuotaForecastEngine {
             )
         }
 
+        // Drop any residual <0.05% official record that overlaps a real cycle or active window
+        let realOfficial = records.filter { !$0.isLocalOnly && $0.peakUsedPercent >= 0.05 }
+        let currentHasUsage = currentReset != nil && window.effectiveUsedPercent(at: now) >= 0.05
+        records = records.filter { rec in
+            if rec.isLocalOnly || rec.peakUsedPercent >= 0.05 { return true }
+            if realOfficial.contains(where: { min(rec.resetsAt, $0.resetsAt).timeIntervalSince(max(rec.cycleStart, $0.cycleStart)) > 60 }) {
+                return false
+            }
+            if currentHasUsage && min(rec.resetsAt, bounds.end).timeIntervalSince(max(rec.cycleStart, bounds.start)) > 60 {
+                return false
+            }
+            return true
+        }
+
         // Backfill up to 3 aligned prior cycles purely from local logs (so Day-1 users immediately see past weekly/5h cycles)
         if let ordered = orderedSourceSessions, let cat = pricing, !ordered.isEmpty, duration >= 3600 {
             let earliestLogDate = ordered.map(\.startedAt).min() ?? now
@@ -739,7 +763,13 @@ public enum QuotaForecastEngine {
                 let prevEnd = bounds.start.addingTimeInterval(-TimeInterval(step - 1) * duration)
                 let prevStart = prevEnd.addingTimeInterval(-duration)
                 guard prevEnd > earliestLogDate else { break }
-                if records.contains(where: { isSameReset($0.resetsAt, prevEnd) }) { continue }
+                let overlapsExisting = records.contains { existing in
+                    if isSameReset(existing.resetsAt, prevEnd) { return true }
+                    let overlapStart = max(existing.cycleStart, prevStart)
+                    let overlapEnd = min(existing.resetsAt, prevEnd)
+                    return overlapEnd.timeIntervalSince(overlapStart) > duration * 0.25
+                }
+                if overlapsExisting { continue }
                 let usage = computeCycleUsage(
                     for: source,
                     window: window,

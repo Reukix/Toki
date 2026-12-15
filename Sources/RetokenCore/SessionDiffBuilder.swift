@@ -150,8 +150,12 @@ public enum SessionDiffBuilder {
                 anchorMessageId = msg.id
                 continue
             }
+            if turnIndex == 0 {
+                turnIndex = 1
+                anchorMessageId = msg.id
+            }
             guard !msg.toolCalls.isEmpty else { continue }
-            let effTurn = max(1, turnIndex)
+            let effTurn = turnIndex
             let targetAnchor = anchorMessageId ?? msg.id
 
             for call in msg.toolCalls {
@@ -384,7 +388,9 @@ public enum SessionDiffBuilder {
 
         var results: [ExtractedHunk] = []
         var currentPath: String? = nil
+        var pendingOldPath: String? = nil
         var currentAction: String = "补丁"
+        var allowEmptyLines = false
         var currentLines: [DiffLine] = []
         var added = 0
         var removed = 0
@@ -393,13 +399,17 @@ public enum SessionDiffBuilder {
 
         func flushCurrent() {
             guard let rawPath = currentPath,
-                  !currentLines.isEmpty,
+                  (!currentLines.isEmpty || allowEmptyLines),
                   let norm = normalizePath(rawPath, projectRoot: projectRoot) else {
                 currentLines = []
                 added = 0
                 removed = 0
+                allowEmptyLines = false
                 return
             }
+            let finalLines: [DiffLine] = currentLines.isEmpty
+                ? [DiffLine(id: 0, kind: .hunkHeader, text: "@@ 文件已删除 @@")]
+                : currentLines
             results.append(ExtractedHunk(
                 resolved: norm.resolved,
                 display: norm.display,
@@ -410,7 +420,7 @@ public enum SessionDiffBuilder {
                     messageId: messageId,
                     toolName: call.name,
                     action: currentAction,
-                    lines: currentLines,
+                    lines: finalLines,
                     addedCount: added,
                     removedCount: removed
                 )
@@ -420,27 +430,83 @@ public enum SessionDiffBuilder {
             added = 0
             removed = 0
             nextLineId = 0
+            allowEmptyLines = false
         }
 
-        let fileHeaders: [(prefix: String, action: String)] = [
-            ("*** Update File:", "编辑"),
-            ("*** Add File:", "写入"),
-            ("*** Delete File:", "删除"),
-            ("+++ b/", "补丁")
+        let applyPatchHeaders: [(prefix: String, action: String, allowEmpty: Bool)] = [
+            ("*** Update File:", "编辑", false),
+            ("*** Add File:", "写入", false),
+            ("*** Delete File:", "删除", true)
         ]
 
         for line in patchText.components(separatedBy: .newlines) {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed == "*** Begin Patch" || trimmed == "*** End Patch" || trimmed.hasPrefix("--- a/") || trimmed.hasPrefix("diff --git") {
+            if trimmed == "*** Begin Patch" || trimmed == "*** End Patch" {
+                flushCurrent()
+                currentPath = nil
+                pendingOldPath = nil
                 continue
             }
+            if trimmed.hasPrefix("diff --git ") {
+                flushCurrent()
+                currentPath = nil
+                pendingOldPath = nil
+                continue
+            }
+            if trimmed.hasPrefix("*** Move to:") {
+                let targetPath = String(trimmed.dropFirst("*** Move to:".count))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !targetPath.isEmpty && targetPath != "/dev/null" {
+                    currentPath = targetPath
+                    currentAction = "重命名"
+                }
+                continue
+            }
+            if trimmed == "--- /dev/null" {
+                flushCurrent()
+                currentPath = nil
+                pendingOldPath = nil
+                continue
+            }
+            if trimmed.hasPrefix("--- a/") {
+                flushCurrent()
+                currentPath = nil
+                let oldPath = String(trimmed.dropFirst("--- a/".count))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                pendingOldPath = oldPath.isEmpty ? nil : oldPath
+                continue
+            }
+            if trimmed == "+++ /dev/null" {
+                flushCurrent()
+                if let deletedPath = pendingOldPath, !deletedPath.isEmpty {
+                    currentPath = deletedPath
+                    currentAction = "删除"
+                    allowEmptyLines = true
+                } else {
+                    currentPath = nil
+                }
+                pendingOldPath = nil
+                continue
+            }
+            if trimmed.hasPrefix("+++ b/") {
+                flushCurrent()
+                let newPath = String(trimmed.dropFirst("+++ b/".count))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                currentPath = (newPath == "/dev/null" || newPath.isEmpty) ? nil : newPath
+                currentAction = pendingOldPath == nil ? "写入" : "补丁"
+                pendingOldPath = nil
+                continue
+            }
+
             var matchedHeader = false
-            for rule in fileHeaders {
+            for rule in applyPatchHeaders {
                 if trimmed.hasPrefix(rule.prefix) {
                     flushCurrent()
                     let path = String(trimmed.dropFirst(rule.prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
                     currentPath = (path == "/dev/null" || path.isEmpty) ? nil : path
                     currentAction = rule.action
+                    allowEmptyLines = rule.allowEmpty
+                    pendingOldPath = nil
                     matchedHeader = true
                     break
                 }
@@ -496,6 +562,7 @@ public enum SessionDiffBuilder {
             case equal(oldIdx: Int, newIdx: Int, text: String)
             case delete(oldIdx: Int, text: String)
             case insert(newIdx: Int, text: String)
+            case header(text: String)
         }
 
         var ops: [Op] = []
@@ -510,6 +577,7 @@ public enum SessionDiffBuilder {
 
         let m = oldMid.count
         let n = newMid.count
+        var isLargeFallback = false
         if m == 0 && n == 0 {
             return ([], 0, 0)
         } else if m * n <= 160_000 {
@@ -542,12 +610,20 @@ public enum SessionDiffBuilder {
                 }
             }
         } else {
-            // Fast fallback for massive block replacements
-            for (idx, line) in oldMid.prefix(120).enumerated() {
+            // Fast fallback for massive block replacements: show bounded preview while keeping exact line totals
+            isLargeFallback = true
+            let shownOld = oldMid.prefix(120)
+            let shownNew = newMid.prefix(120)
+            for (idx, line) in shownOld.enumerated() {
                 ops.append(.delete(oldIdx: prefixLen + idx + 1, text: line))
             }
-            for (idx, line) in newMid.prefix(120).enumerated() {
+            for (idx, line) in shownNew.enumerated() {
                 ops.append(.insert(newIdx: prefixLen + idx + 1, text: line))
+            }
+            let omittedOld = max(0, oldMid.count - shownOld.count)
+            let omittedNew = max(0, newMid.count - shownNew.count)
+            if omittedOld > 0 || omittedNew > 0 {
+                ops.append(.header(text: "@@ 变更过大已折叠预览（其余 -\(omittedOld) / +\(omittedNew) 行省略） @@"))
             }
         }
 
@@ -573,7 +649,13 @@ public enum SessionDiffBuilder {
             case .insert(let ni, let t):
                 result.append(DiffLine(id: idx, kind: .added, oldLineNumber: nil, newLineNumber: ni, text: t))
                 added += 1
+            case .header(let t):
+                result.append(DiffLine(id: idx, kind: .hunkHeader, oldLineNumber: nil, newLineNumber: nil, text: t))
             }
+        }
+        if isLargeFallback {
+            added = newMid.count
+            removed = oldMid.count
         }
         return (result, added, removed)
     }

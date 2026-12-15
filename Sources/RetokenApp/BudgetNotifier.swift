@@ -7,12 +7,20 @@ import UserNotifications
 final class BudgetNotifier {
     private let sentKeysKey = "toki.budget.sentNotifications.v1"
     private let lowWindowsKey = "toki.quota.lowWindows.v1"
-    private var sentKeys: Set<String>
+    private var sentTimestamps: [String: TimeInterval]
     private var previouslyLowWindows: Set<String>
 
     init() {
-        let stored = UserDefaults.standard.stringArray(forKey: sentKeysKey) ?? []
-        self.sentKeys = Set(stored)
+        if let dict = UserDefaults.standard.dictionary(forKey: sentKeysKey) as? [String: Double] {
+            self.sentTimestamps = dict
+        } else if let legacy = UserDefaults.standard.stringArray(forKey: sentKeysKey) {
+            let now = Date().timeIntervalSince1970
+            var migrated: [String: TimeInterval] = [:]
+            for key in legacy { migrated[key] = now }
+            self.sentTimestamps = migrated
+        } else {
+            self.sentTimestamps = [:]
+        }
         let storedLow = UserDefaults.standard.stringArray(forKey: lowWindowsKey) ?? []
         self.previouslyLowWindows = Set(storedLow)
     }
@@ -40,28 +48,28 @@ final class BudgetNotifier {
         if evaluation.daily.isConfigured && evaluation.daily.level != .normal {
             let levelTag = evaluation.daily.level == .exceeded ? "exceeded" : "warning"
             let dedupKey = "daily:\(dayKey):\(levelTag)"
-            if !sentKeys.contains(dedupKey) {
+            if sentTimestamps[dedupKey] == nil {
                 let pct = Int((evaluation.daily.ratio * 100).rounded())
                 let title = evaluation.daily.level == .exceeded
                     ? "Toki：今日 AI 费用已超预算"
                     : "Toki：今日 AI 费用已达 \(pct)%"
                 let body = "今日已消费 \(pricing.formatCost(usd: evaluation.daily.spentUSD)) / 预算 \(pricing.formatCost(usd: evaluation.daily.limitUSD))"
                 deliver(identifier: dedupKey, title: title, body: body)
-                recordSent(dedupKey)
+                recordSent(dedupKey, now: referenceDate)
             }
         }
 
         if evaluation.monthly.isConfigured && evaluation.monthly.level != .normal {
             let levelTag = evaluation.monthly.level == .exceeded ? "exceeded" : "warning"
             let dedupKey = "monthly:\(monthKey):\(levelTag)"
-            if !sentKeys.contains(dedupKey) {
+            if sentTimestamps[dedupKey] == nil {
                 let pct = Int((evaluation.monthly.ratio * 100).rounded())
                 let title = evaluation.monthly.level == .exceeded
                     ? "Toki：本月 AI 费用已超预算"
                     : "Toki：本月 AI 费用已达 \(pct)%"
                 let body = "本月累计 \(pricing.formatCost(usd: evaluation.monthly.spentUSD)) / 预算 \(pricing.formatCost(usd: evaluation.monthly.limitUSD))"
                 deliver(identifier: dedupKey, title: title, body: body)
-                recordSent(dedupKey)
+                recordSent(dedupKey, now: referenceDate)
             }
         }
     }
@@ -95,23 +103,24 @@ final class BudgetNotifier {
                     previouslyLowWindows.remove(winKey)
                     lowSetChanged = true
                     let recoverKey = "quota-reset:\(winKey):\(cycleTag)"
-                    if !sentKeys.contains(recoverKey) {
+                    if sentTimestamps[recoverKey] == nil {
                         deliver(
                             identifier: recoverKey,
                             title: "Toki：\(src.displayName) 额度已满血恢复",
                             body: "\(win.label) 已重置至 \(remInt)%，可以继续安心使用。"
                         )
-                        recordSent(recoverKey)
+                        recordSent(recoverKey, now: referenceDate)
                     }
                 }
 
-                // 2. Low quota / imminent depletion alert (deduplicated per window reset cycle)
-                let isCritical = rem <= 20.0 || fc?.paceStatus == .exhausted
-                let isUrgentDepletion = fc?.paceStatus == .atRisk && rem <= 35.0
+                // 2. Low quota / imminent depletion alert (deduplicated per window reset cycle; never fire on expired/reset windows)
+                let expired = win.isExpired(at: referenceDate)
+                let isCritical = !expired && (rem <= 20.0 || fc?.paceStatus == .exhausted)
+                let isUrgentDepletion = !expired && (fc?.paceStatus == .atRisk && rem <= 35.0)
                 if isCritical || isUrgentDepletion {
                     let levelTag = rem <= 1.0 ? "exhausted" : "low"
                     let alertKey = "quota-low:\(winKey):\(cycleTag):\(levelTag)"
-                    if !sentKeys.contains(alertKey) {
+                    if sentTimestamps[alertKey] == nil {
                         let title = rem <= 1.0
                             ? "Toki：\(src.displayName) \(win.label) 已耗尽"
                             : "Toki：\(src.displayName) \(win.label) 仅剩 \(remInt)%"
@@ -124,7 +133,7 @@ final class BudgetNotifier {
                             body = resetDesc.map { "当前剩余 \(remInt)% · \($0)。" } ?? "当前剩余 \(remInt)%，请注意控制调用节奏。"
                         }
                         deliver(identifier: alertKey, title: title, body: body)
-                        recordSent(alertKey)
+                        recordSent(alertKey, now: referenceDate)
                     }
                 }
             }
@@ -135,14 +144,14 @@ final class BudgetNotifier {
                     guard card.isExpiringSoon(within: 24 * 3600, at: referenceDate),
                           let exp = card.expiresAt else { continue }
                     let expKey = "reset-card-exp:\(card.id)"
-                    if !sentKeys.contains(expKey) {
+                    if sentTimestamps[expKey] == nil {
                         let eta = TokenFormatter.shortDuration(seconds: max(60, exp.timeIntervalSince(referenceDate)))
                         deliver(
                             identifier: expKey,
                             title: "Toki：\(src.displayName) 重置卡即将过期",
                             body: "「\(card.displayTitle)」将在 \(eta) 后过期（\(DateFormatting.compactForecastTime(exp, now: referenceDate))），别忘了按需使用。"
                         )
-                        recordSent(expKey)
+                        recordSent(expKey, now: referenceDate)
                     }
                 }
             }
@@ -181,11 +190,15 @@ final class BudgetNotifier {
         }
     }
 
-    private func recordSent(_ key: String) {
-        sentKeys.insert(key)
-        if sentKeys.count > 96 {
-            sentKeys = Set(sentKeys.sorted().suffix(48))
+    private func recordSent(_ key: String, now: Date = Date()) {
+        let nowEpoch = now.timeIntervalSince1970
+        sentTimestamps[key] = nowEpoch
+        let cutoff = nowEpoch - 60 * 86_400
+        sentTimestamps = sentTimestamps.filter { $0.value >= cutoff }
+        if sentTimestamps.count > 256 {
+            let newest = sentTimestamps.sorted { $0.value > $1.value }.prefix(256)
+            sentTimestamps = Dictionary(uniqueKeysWithValues: newest.map { ($0.key, $0.value) })
         }
-        UserDefaults.standard.set(Array(sentKeys), forKey: sentKeysKey)
+        UserDefaults.standard.set(sentTimestamps, forKey: sentKeysKey)
     }
 }

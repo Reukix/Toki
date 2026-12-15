@@ -510,6 +510,27 @@ public enum ToolUsageAnalyticsEngine {
             }
             if self.sessionIds.insert(sessionId).inserted {
                 self.recentSessions.append((sessionId, date))
+            } else if let idx = self.recentSessions.firstIndex(where: { $0.id == sessionId }),
+                      date > self.recentSessions[idx].date {
+                self.recentSessions[idx].date = date
+            }
+        }
+
+        mutating func merge(other: ExtAcc) {
+            guard other.calls > 0 || !other.sessionIds.isEmpty else { return }
+            self.calls += other.calls
+            self.errors += other.errors
+            self.sources.formUnion(other.sources)
+            if let d = other.lastUsedAt, self.lastUsedAt == nil || d > self.lastUsedAt! {
+                self.lastUsedAt = d
+            }
+            for (sid, dt) in other.recentSessions {
+                if self.sessionIds.insert(sid).inserted {
+                    self.recentSessions.append((sid, dt))
+                } else if let idx = self.recentSessions.firstIndex(where: { $0.id == sid }),
+                          dt > self.recentSessions[idx].date {
+                    self.recentSessions[idx].date = dt
+                }
             }
         }
 
@@ -655,40 +676,42 @@ public enum ToolUsageAnalyticsEngine {
                 return lhs.totalCalls > rhs.totalCalls
             }
 
+        func matchesSourceFilter(_ provider: SkillProvider) -> Bool {
+            guard let sourceFilter else { return true }
+            return provider == .universal || provider.agentSource == sourceFilter
+        }
+
         // Match Installed Skills (standalone + plugin skills + built-in skills)
         var matchedSkillTokens = Set<String>()
         var skillUsageById: [String: ExtensionUsageStat] = [:]
+        var skillAccById: [String: ExtAcc] = [:]
 
-        func resolveSkillStat(for skill: InstalledSkill) -> ExtensionUsageStat {
+        func resolveSkillAcc(for skill: InstalledSkill) -> ExtAcc {
             let candidates = candidateSkillTokens(for: skill)
             var merged = ExtAcc()
             for (obsKey, acc) in skillAcc {
                 if skillTokenMatches(observed: obsKey, candidates: candidates) {
                     matchedSkillTokens.insert(obsKey)
-                    for (sid, dt) in acc.recentSessions {
-                        merged.merge(calls: 0, errors: 0, sessionId: sid, source: acc.sources.first ?? .antigravity, date: dt)
-                    }
-                    merged.calls += acc.calls
-                    merged.errors += acc.errors
-                    merged.sources.formUnion(acc.sources)
-                    if let d = acc.lastUsedAt, merged.lastUsedAt == nil || d > merged.lastUsedAt! {
-                        merged.lastUsedAt = d
-                    }
+                    merged.merge(other: acc)
                 }
             }
-            return merged.toStat(now: referenceDate)
+            return merged
         }
 
-        let userSkills: [InstalledSkill] = inventory.standaloneSkills + inventory.plugins.flatMap(\.skills)
+        let userSkills: [InstalledSkill] = (inventory.standaloneSkills + inventory.plugins.flatMap(\.skills))
+            .filter { matchesSourceFilter($0.provider) }
         var skillAudits: [SkillUsageAuditRow] = []
         for skill in userSkills {
-            let stat = resolveSkillStat(for: skill)
+            let acc = resolveSkillAcc(for: skill)
+            skillAccById[skill.id] = acc
+            let stat = acc.toStat(now: referenceDate)
             skillUsageById[skill.id] = stat
             skillAudits.append(SkillUsageAuditRow(skill: skill, usage: stat))
         }
-        for builtIn in inventory.builtInSkills {
-            let stat = resolveSkillStat(for: builtIn)
-            skillUsageById[builtIn.id] = stat
+        for builtIn in inventory.builtInSkills where matchesSourceFilter(builtIn.provider) {
+            let acc = resolveSkillAcc(for: builtIn)
+            skillAccById[builtIn.id] = acc
+            skillUsageById[builtIn.id] = acc.toStat(now: referenceDate)
         }
 
         skillAudits.sort { lhs, rhs in
@@ -696,26 +719,46 @@ public enum ToolUsageAnalyticsEngine {
             return lhs.skill.name.localizedCaseInsensitiveCompare(rhs.skill.name) == .orderedAscending
         }
 
-        // Match Installed MCP Servers
-        var mcpUsageById: [String: ExtensionUsageStat] = [:]
-        var mcpAudits: [MCPUsageAuditRow] = []
-        for server in inventory.mcpServers {
-            let candidates = candidateMCPTokens(for: server)
-            var merged = ExtAcc()
-            for (obsKey, acc) in mcpServerAcc {
-                if mcpTokenMatches(observed: obsKey, candidates: candidates) {
-                    for (sid, dt) in acc.recentSessions {
-                        merged.merge(calls: 0, errors: 0, sessionId: sid, source: acc.sources.first ?? .antigravity, date: dt)
-                    }
-                    merged.calls += acc.calls
-                    merged.errors += acc.errors
-                    merged.sources.formUnion(acc.sources)
-                    if let d = acc.lastUsedAt, merged.lastUsedAt == nil || d > merged.lastUsedAt! {
-                        merged.lastUsedAt = d
-                    }
+        // Match Installed MCP Servers (prefer highest-specificity match per observed key to prevent cross-server double-counting)
+        let scopedMCPServers = inventory.mcpServers.filter { matchesSourceFilter($0.provider) }
+        var pluginMCPCounts: [String: Int] = [:]
+        for server in scopedMCPServers {
+            if let pn = server.pluginName, !pn.isEmpty {
+                pluginMCPCounts[normalizeExtensionToken(pn), default: 0] += 1
+            }
+        }
+
+        var mcpAccById: [String: ExtAcc] = [:]
+        for (obsKey, acc) in mcpServerAcc {
+            var bestScore = 0
+            var matchedServerIds: [String] = []
+            for server in scopedMCPServers {
+                let pCount = server.pluginName.map { pluginMCPCounts[normalizeExtensionToken($0)] ?? 1 } ?? 0
+                let score = mcpMatchSpecificity(
+                    observed: obsKey,
+                    server: server,
+                    pluginServerCount: pCount,
+                    observedSources: acc.sources
+                )
+                guard score > 0 else { continue }
+                if score > bestScore {
+                    bestScore = score
+                    matchedServerIds = [server.id]
+                } else if score == bestScore {
+                    matchedServerIds.append(server.id)
                 }
             }
-            let stat = merged.toStat(now: referenceDate)
+            for sid in matchedServerIds {
+                var existing = mcpAccById[sid] ?? ExtAcc()
+                existing.merge(other: acc)
+                mcpAccById[sid] = existing
+            }
+        }
+
+        var mcpUsageById: [String: ExtensionUsageStat] = [:]
+        var mcpAudits: [MCPUsageAuditRow] = []
+        for server in scopedMCPServers {
+            let stat = (mcpAccById[server.id] ?? ExtAcc()).toStat(now: referenceDate)
             mcpUsageById[server.id] = stat
             mcpAudits.append(MCPUsageAuditRow(server: server, usage: stat))
         }
@@ -725,55 +768,24 @@ public enum ToolUsageAnalyticsEngine {
             return lhs.server.name.localizedCaseInsensitiveCompare(rhs.server.name) == .orderedAscending
         }
 
-        // Aggregate Plugin Usage across its Skills & MCP servers
+        // Aggregate Plugin Usage directly from full child ExtAccs so sessionCount and recentSessionIds stay exact
+        let scopedPlugins = inventory.plugins.filter { matchesSourceFilter($0.provider) }
         var pluginUsageById: [String: ExtensionUsageStat] = [:]
         var pluginAudits: [PluginUsageAuditRow] = []
-        for plugin in inventory.plugins {
-            var calls = 0
-            var errors = 0
-            var sessionIds = Set<String>()
-            var sources = Set<AgentSource>()
-            var lastUsed: Date? = nil
-            var recentOrdered: [String] = []
-
+        for plugin in scopedPlugins {
+            var merged = ExtAcc()
             for sk in plugin.skills {
-                if let st = skillUsageById[sk.id], st.callCount > 0 {
-                    calls += st.callCount
-                    errors += st.errorCount
-                    sources.formUnion(st.sources)
-                    if let d = st.lastUsedAt, lastUsed == nil || d > lastUsed! { lastUsed = d }
-                    for sid in st.recentSessionIds where sessionIds.insert(sid).inserted {
-                        recentOrdered.append(sid)
-                    }
+                if let childAcc = skillAccById[sk.id] {
+                    merged.merge(other: childAcc)
                 }
             }
             for srv in plugin.mcpServers {
-                if let st = mcpUsageById[srv.id], st.callCount > 0 {
-                    calls += st.callCount
-                    errors += st.errorCount
-                    sources.formUnion(st.sources)
-                    if let d = st.lastUsedAt, lastUsed == nil || d > lastUsed! { lastUsed = d }
-                    for sid in st.recentSessionIds where sessionIds.insert(sid).inserted {
-                        recentOrdered.append(sid)
-                    }
+                if let childAcc = mcpAccById[srv.id] {
+                    merged.merge(other: childAcc)
                 }
             }
 
-            let stat: ExtensionUsageStat
-            if calls > 0 {
-                let isRecent = lastUsed.map { referenceDate.timeIntervalSince($0) <= 14 * 86_400 } ?? false
-                stat = ExtensionUsageStat(
-                    callCount: calls,
-                    errorCount: errors,
-                    sessionCount: max(sessionIds.count, 1),
-                    lastUsedAt: lastUsed,
-                    sources: AgentSource.allCases.filter { sources.contains($0) },
-                    recentSessionIds: Array(recentOrdered.prefix(8)),
-                    status: (isRecent || calls >= 3) ? .active : .occasional
-                )
-            } else {
-                stat = .unused
-            }
+            let stat = merged.toStat(now: referenceDate)
             pluginUsageById[plugin.id] = stat
             pluginAudits.append(PluginUsageAuditRow(plugin: plugin, usage: stat))
         }
@@ -843,29 +855,46 @@ public enum ToolUsageAnalyticsEngine {
         return false
     }
 
-    private static func candidateMCPTokens(for server: InstalledMCPServer) -> Set<String> {
-        var set = Set<String>()
+    /// Computes a specificity score (`0` = no match) for matching an observed MCP server token
+    /// against an installed MCP server without wildcard prefix collisions or multi-server plugin aliasing.
+    private static func mcpMatchSpecificity(
+        observed: String,
+        server: InstalledMCPServer,
+        pluginServerCount: Int,
+        observedSources: Set<AgentSource>
+    ) -> Int {
         let sName = normalizeExtensionToken(server.name)
-        if !sName.isEmpty { set.insert(sName) }
-        if let pn = server.pluginName, !pn.isEmpty {
-            let pNorm = normalizeExtensionToken(pn)
-            if !pNorm.isEmpty {
-                set.insert(pNorm)
-                set.insert("\(pNorm)_\(sName)")
-                set.insert("plugin_\(pNorm)_\(sName)")
+        guard !sName.isEmpty else { return 0 }
+        let pNorm = server.pluginName.map(normalizeExtensionToken) ?? ""
+
+        // Provider affinity bonus so identical server names across providers map to the active provider first
+        let providerBonus: Int = {
+            if let src = server.provider.agentSource {
+                return observedSources.contains(src) ? 10 : 0
+            }
+            return 5 // universal
+        }()
+
+        // Tier 1: Exact plugin+server qualified forms (`<plugin>_<server>`, `plugin_<plugin>_<server>`)
+        if !pNorm.isEmpty {
+            if observed == "\(pNorm)_\(sName)" || observed == "plugin_\(pNorm)_\(sName)" {
+                return 100 + providerBonus
             }
         }
-        return set
-    }
-
-    private static func mcpTokenMatches(observed: String, candidates: Set<String>) -> Bool {
-        if candidates.contains(observed) { return true }
-        // Handle Antigravity `<plugin>_<server>` (e.g. `cloudflare_cloudflare`) or Claude `plugin_<p>_<s>`
-        for cand in candidates where cand.count >= 3 {
-            if observed == "\(cand)_\(cand)" { return true }
-            if observed.hasPrefix("plugin_") && observed.hasSuffix("_\(cand)") { return true }
-            if observed.hasPrefix("\(cand)_") && observed.count <= cand.count * 2 + 4 { return true }
+        // Tier 2: Exact server name or canonical duplicated/plugin-prefixed server forms
+        if observed == sName || observed == "\(sName)_\(sName)" || observed == "plugin_\(sName)" {
+            return 80 + providerBonus
         }
-        return false
+        // Tier 3: Claude Code `plugin_<other>_<server>` exact suffix match for unambiguous server names
+        if sName.count >= 3 && observed.hasPrefix("plugin_") && observed.hasSuffix("_\(sName)") {
+            return 60 + providerBonus
+        }
+        // Tier 4: Bare plugin name ONLY when this plugin exposes a single MCP server (or pluginName == serverName)
+        if !pNorm.isEmpty && (pNorm == sName || pluginServerCount <= 1) {
+            if observed == pNorm || observed == "\(pNorm)_\(pNorm)" || observed == "plugin_\(pNorm)" {
+                return 40 + providerBonus
+            }
+        }
+        return 0
     }
 }

@@ -685,6 +685,11 @@ enum ParserUtilities {
             let digits = tail.prefix { $0.isNumber || $0 == "-" }
             if let code = Int(digits), code != 0 { return true }
         }
+        if let codeRange = trimmed.range(of: "\"exit_code\":", options: .caseInsensitive) {
+            let tail = trimmed[codeRange.upperBound...].drop(while: { $0 == " " || $0 == "\t" })
+            let digits = tail.prefix { $0.isNumber || $0 == "-" }
+            if let code = Int(digits), code != 0 { return true }
+        }
 
         // Check structured error prefixes in the first ~3 lines (tool failure envelopes)
         let head = trimmed.prefix(320)
